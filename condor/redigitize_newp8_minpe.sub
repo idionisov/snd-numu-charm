@@ -1,0 +1,10 @@
+executable            = /afs/cern.ch/work/i/idioniso/snd-numu-charm/condor/redigitize_newp8_minpe.sh
+arguments             = $(PART)
+output                = /afs/cern.ch/work/i/idioniso/snd-numu-charm/condor/logs/redigi_minpe_$(PART).out
+error                 = /afs/cern.ch/work/i/idioniso/snd-numu-charm/condor/logs/redigi_minpe_$(PART).err
+log                   = /afs/cern.ch/work/i/idioniso/snd-numu-charm/condor/logs/redigi_minpe_$(PART).log
++JobFlavour           = "espresso"
+request_cpus          = 1
+request_memory        = 2000 MB
+getenv                = False
+queue PART from seq 1 1000 |

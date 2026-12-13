@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Create MinPE-redigitized (TI18 2022) copies of newP8 sndLHC.Genie-TGeant4_dig.root.
+
+- Reads latest `cbmsim` cycle (never touches source files).
+- Writes `sndLHC.Genie-TGeant4_digMinPE.root` into `newP8_minpe/<part>/`.
+- Drops `RecoTracks*` branches when present (re-reconstruction required after redigitization).
+- Preserves original `Digi_MuFilterHits` in `Digi_MuFilterHits_Raw`.
+
+Usage:
+  python3 scripts/qdc_calib/redigitize_newp8_minpe.py --partitions 1
+  python3 scripts/qdc_calib/redigitize_newp8_minpe.py --partitions 1-1000
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+import zlib
+from pathlib import Path
+from typing import List, Optional
+
+import numpy as np
+import ROOT
+
+ROOT.gROOT.SetBatch(True)
+ROOT.PyConfig.IgnoreCommandLineOptions = True
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from snd import load_trident_libraries
+load_trident_libraries(str(REPO_ROOT))
+
+import scripts.qdc_calib.min_pe as mpe
+
+SRC_ROOT = Path("/eos/user/i/idioniso/snd-numu-charm/data/newP8")
+DST_ROOT = Path("/eos/user/i/idioniso/snd-numu-charm/data/newP8_minpe")
+
+SRC_FILE = "sndLHC.Genie-TGeant4_dig.root"
+DST_FILE = "sndLHC.Genie-TGeant4_digMinPE.root"
+
+
+def parse_partitions(spec: str) -> List[int]:
+    out = set()
+    for chunk in spec.split(","):
+        chunk = chunk.strip()
+        if "-" in chunk:
+            a, b = chunk.split("-", 1)
+            out.update(range(int(a), int(b) + 1))
+        elif chunk.isdigit():
+            out.add(int(chunk))
+    return sorted(out)
+
+
+def redigitize_file(src_path: Path, dst_path: Path, calc: mpe.MinPE, max_events: Optional[int] = None) -> bool:
+    if not src_path.exists():
+        print(f"[!] Missing source file: {src_path}")
+        return False
+
+    t0 = time.time()
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(zlib.crc32(str(src_path).encode()))
+
+    f_src = ROOT.TFile.Open(str(src_path), "READ")
+    if not f_src or f_src.IsZombie():
+        print(f"[!] Cannot open {src_path}")
+        return False
+
+    # Always read latest cycle `cbmsim` (earlier AutoSave cycles can lack Digi_MuFilterHits)
+    t_src = f_src.Get("cbmsim")
+    if not t_src:
+        print(f"[!] No cbmsim in {src_path}")
+        f_src.Close()
+        return False
+
+    # Drop stale RecoTracks* branches
+    dropped_tracks = []
+    for br in t_src.GetListOfBranches():
+        bname = br.GetName()
+        if bname.startswith("RecoTracks") or bname == "RecoTracks":
+            t_src.SetBranchStatus(bname, 0)
+            dropped_tracks.append(bname)
+
+    n_entries = int(t_src.GetEntries())
+    if max_events is not None and max_events > 0:
+        n_entries = min(n_entries, max_events)
+
+    f_dst = ROOT.TFile.Open(str(dst_path), "RECREATE")
+    f_dst.cd()
+
+    for k in f_src.GetListOfKeys():
+        name = k.GetName()
+        if name != "cbmsim":
+            obj = k.ReadObj()
+            obj.Write(name, ROOT.TObject.kSingleKey)
+
+    has_digi = bool(t_src.GetBranch("Digi_MuFilterHits"))
+    has_raw = bool(t_src.GetBranch("Digi_MuFilterHits_Raw"))
+
+    # Clone all other branches without Digi_MuFilterHits to avoid dangling TClonesArray pointers
+    if has_digi:
+        t_src.SetBranchStatus("Digi_MuFilterHits", 0)
+    t_new = t_src.CloneTree(0)
+    if has_digi:
+        t_src.SetBranchStatus("Digi_MuFilterHits", 1)
+
+    orig_hits = ROOT.TClonesArray("MuFilterHit")
+    if has_digi:
+        t_src.SetBranchAddress("Digi_MuFilterHits", orig_hits)
+    elif has_raw:
+        t_src.SetBranchAddress("Digi_MuFilterHits_Raw", orig_hits)
+
+    raw_hits = ROOT.TClonesArray("MuFilterHit") if (has_digi and not has_raw) else None
+    if raw_hits is not None:
+        t_new.Branch("Digi_MuFilterHits_Raw", raw_hits)
+
+    cal_hits = ROOT.TClonesArray("MuFilterHit")
+    t_new.Branch("Digi_MuFilterHits", cal_hits)
+
+    total_orig = 0
+    total_cal = 0
+    has_any_orig = has_digi or has_raw
+
+    for i in range(n_entries):
+        t_src.GetEntry(i)
+        cal_hits.Clear()
+        if raw_hits is not None:
+            raw_hits.Clear()
+
+        by_bar = calc.group_mcpoints_by_bar(t_src.MuFilterPoint)
+        if has_any_orig:
+            n_orig = orig_hits.GetEntriesFast()
+            total_orig += n_orig
+            hit_idx = 0
+            for j in range(n_orig):
+                h = orig_hits.At(j)
+                if raw_hits is not None:
+                    rh = raw_hits.ConstructedAt(j)
+                    ROOT.MuFilterHit(h).Copy(rh)
+                did = h.GetDetectorID()
+                clusters = by_bar.get(did, [])
+                if not clusters:
+                    continue
+                pts = clusters[0]
+                pes = calc.get_sipm_pes(pts, det_id=did)
+                if any(not calc.is_small_sipm(did, ch) and calc.channel_fires(did, ch, pe, rng) for ch, pe in enumerate(pes)):
+                    new_h = cal_hits.ConstructedAt(hit_idx)
+                    ROOT.MuFilterHit(h).Copy(new_h)
+                    hit_idx += 1
+            total_cal += cal_hits.GetEntriesFast()
+        else:
+            hit_idx = 0
+            for did, clusters in by_bar.items():
+                pts = clusters[0]
+                pes = calc.get_sipm_pes(pts, det_id=did)
+                if any(not calc.is_small_sipm(did, ch) and calc.channel_fires(did, ch, pe, rng) for ch, pe in enumerate(pes)):
+                    new_h = cal_hits.ConstructedAt(hit_idx)
+                    new_h.SetDetectorID(did)
+                    hit_idx += 1
+            total_cal += cal_hits.GetEntriesFast()
+
+        t_new.Fill()
+
+    t_new.Write("cbmsim", ROOT.TObject.kOverwrite)
+    f_dst.Close()
+    f_src.Close()
+
+    elapsed = time.time() - t0
+    ret = (100.0 * total_cal / total_orig) if total_orig > 0 else 100.0
+    drop_info = f" | dropped={dropped_tracks}" if dropped_tracks else ""
+    print(f"[✓] {dst_path.parent.name}/{dst_path.name}: {n_entries} ev in {elapsed:.1f}s | Hits {total_orig}->{total_cal} ({ret:.1f}%){drop_info}", flush=True)
+    return True
+
+
+def process_partition(part: int, calc: mpe.MinPE, max_events: Optional[int] = None) -> int:
+    src_file = SRC_ROOT / str(part) / SRC_FILE
+    dst_file = DST_ROOT / str(part) / DST_FILE
+    if not src_file.exists():
+        print(f"[!] Missing source file: {src_file}", flush=True)
+        return 0
+    return 1 if redigitize_file(src_file, dst_file, calc, max_events=max_events) else 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--partitions", type=str, required=True, help="e.g. 1 or 1-1000")
+    parser.add_argument("--max-events", type=int, default=None)
+    args = parser.parse_args()
+
+    calc = mpe.MinPE(
+        year=2022,
+        is_testbeam=False,
+        include_dispersion=True,
+        k_factors_csv=str(REPO_ROOT / "config/sipm_photoelectron_reduction_factors_v2.csv"),
+    )
+    parts = parse_partitions(args.partitions)
+    t0 = time.time()
+    total_ok = 0
+    for p in parts:
+        total_ok += process_partition(p, calc, max_events=args.max_events)
+    print(f"[*] Done: {total_ok} files across {len(parts)} partition(s) in {time.time() - t0:.1f}s.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

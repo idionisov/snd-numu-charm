@@ -34,6 +34,20 @@ if str(REPO_ROOT) not in sys.path:
 from snd import load_trident_libraries
 load_trident_libraries(str(REPO_ROOT))
 
+# Copy-construct a MuFilterHit into a TClonesArray slot. `ROOT.MuFilterHit(h).Copy(dst)` from Python
+# falls back to TObject::Copy and leaves the destination hit uninitialized (detID -1, garbage fields).
+ROOT.gInterpreter.Declare("""
+#include "TClonesArray.h"
+namespace minpe_util {
+inline void copy_hit(TClonesArray& arr, int i, const MuFilterHit& h) { new (arr[i]) MuFilterHit(h); }
+}
+""")
+
+
+def copy_hit(arr, i: int, hit) -> None:
+    """Store a full copy of `hit` at index `i` of the MuFilterHit TClonesArray `arr`."""
+    ROOT.minpe_util.copy_hit(arr, i, hit)
+
 import scripts.qdc_calib.min_pe as mpe
 
 SRC_ROOT = Path("/eos/user/i/idioniso/snd-numu-charm/data/newP8")
@@ -53,6 +67,22 @@ def parse_partitions(spec: str) -> List[int]:
         elif chunk.isdigit():
             out.add(int(chunk))
     return sorted(out)
+
+
+def bar_fires(calc: mpe.MinPE, det_id: int, by_bar: dict, rng: np.random.Generator) -> bool:
+    """MinPE decision for one MuFilter bar: True if any large-SiPM channel fires.
+
+    `by_bar` is `calc.group_mcpoints_by_bar(MuFilterPoint)`. Bars without MC points never fire.
+    Shared by whole-file redigitization and per-event users (e.g. Hough-tuning sample builders).
+    """
+    clusters = by_bar.get(det_id, [])
+    if not clusters:
+        return False
+    pes = calc.get_sipm_pes(clusters[0], det_id=det_id)
+    return any(
+        not calc.is_small_sipm(det_id, ch) and calc.channel_fires(det_id, ch, pe, rng)
+        for ch, pe in enumerate(pes)
+    )
 
 
 def redigitize_file(
@@ -113,7 +143,11 @@ def redigitize_file(
         name = k.GetName()
         if name != "cbmsim":
             obj = k.ReadObj()
-            obj.Write(name, ROOT.TObject.kSingleKey)
+            if isinstance(obj, ROOT.TTree):
+                # Clone baskets properly; obj.Write() only writes the TTree header
+                obj.CloneTree(-1, "fast").Write(name, ROOT.TObject.kOverwrite)
+            else:
+                obj.Write(name, ROOT.TObject.kSingleKey)
 
     has_digi = bool(t_src.GetBranch("Digi_MuFilterHits"))
     has_raw = bool(t_src.GetBranch("Digi_MuFilterHits_Raw"))
@@ -144,9 +178,9 @@ def redigitize_file(
 
     for i in range(n_entries):
         t_src.GetEntry(i)
-        cal_hits.Clear()
+        cal_hits.Delete()
         if raw_hits is not None:
-            raw_hits.Clear()
+            raw_hits.Delete()
 
         by_bar = calc.group_mcpoints_by_bar(t_src.MuFilterPoint)
         if has_any_orig:
@@ -156,25 +190,15 @@ def redigitize_file(
             for j in range(n_orig):
                 h = orig_hits.At(j)
                 if raw_hits is not None:
-                    rh = raw_hits.ConstructedAt(j)
-                    ROOT.MuFilterHit(h).Copy(rh)
-                did = h.GetDetectorID()
-                clusters = by_bar.get(did, [])
-                if not clusters:
-                    continue
-                pts = clusters[0]
-                pes = calc.get_sipm_pes(pts, det_id=did)
-                if any(not calc.is_small_sipm(did, ch) and calc.channel_fires(did, ch, pe, rng) for ch, pe in enumerate(pes)):
-                    new_h = cal_hits.ConstructedAt(hit_idx)
-                    ROOT.MuFilterHit(h).Copy(new_h)
+                    copy_hit(raw_hits, j, h)
+                if bar_fires(calc, h.GetDetectorID(), by_bar, rng):
+                    copy_hit(cal_hits, hit_idx, h)
                     hit_idx += 1
             total_cal += cal_hits.GetEntriesFast()
         else:
             hit_idx = 0
-            for did, clusters in by_bar.items():
-                pts = clusters[0]
-                pes = calc.get_sipm_pes(pts, det_id=did)
-                if any(not calc.is_small_sipm(did, ch) and calc.channel_fires(did, ch, pe, rng) for ch, pe in enumerate(pes)):
+            for did in by_bar:
+                if bar_fires(calc, did, by_bar, rng):
                     new_h = cal_hits.ConstructedAt(hit_idx)
                     new_h.SetDetectorID(did)
                     hit_idx += 1

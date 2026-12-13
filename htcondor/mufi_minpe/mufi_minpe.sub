@@ -1,0 +1,48 @@
+# ==============================================================================
+# HTCondor Submit File: SND@LHC MinPE MuFilter Redigitization
+#
+# Per partition (newP8 -> newP8_minpe):
+#   Symlinks : MCEB.root, Genie-TGeant4.root, *.ghep.root, *.gst.root,
+#              ship.params.Genie-TGeant4.root, geofile_full.Genie-TGeant4.root
+#   Input    : sndLHC.Genie-TGeant4_MCEB_dig.root
+#   Output   : sndLHC.Genie-TGeant4_MCEB_digMinPE.root
+#
+# Usage:
+#   condor_submit htcondor/mufi_minpe/mufi_minpe.sub
+# ==============================================================================
+
+base_dir                = /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/mufi_minpe
+initialdir              = $(base_dir)
+
+flavour                 = $(flavour:espresso)
+args_file               = $(args_file:$(base_dir)/args_nu14_volTarget_1000.txt)
+
+src_root                = $(src_root:/eos/user/i/idioniso/snd-numu-charm/data/newP8)
+dst_root                = $(dst_root:/eos/user/i/idioniso/snd-numu-charm/data/newP8_minpe)
+
+executable              = $(base_dir)/run_mufi_minpe_partition.sh
+arguments               = $(partition) $(src_root) $(dst_root)
+environment             = "FORCE=$(force:0)"
+
+output                  = $(base_dir)/out/mufi_minpe_part$(partition)_$(ClusterId)_$(ProcId).out
+error                   = $(base_dir)/err/mufi_minpe_part$(partition)_$(ClusterId)_$(ProcId).err
+log                     = $(base_dir)/log/mufi_minpe_$(ClusterId).log
+
+getenv                  = False
+notification            = Never
+requirements            = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour             = "$(flavour)"
++AccountingGroup        = "group_u_SNDLHC.users"
+MY.JobRequiresAFS       = True
+
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+transfer_input_files    = $(base_dir)/sndswEnv.sh
+
+request_cpus            = 1
+request_memory          = 2GB
+request_disk            = 2GB
+max_retries             = 2
+
+queue partition from $(args_file)

@@ -174,9 +174,37 @@ def redigitize_file(src_path: Path, dst_path: Path, calc: mpe.MinPE, max_events:
     return True
 
 
-def process_partition(part: int, calc: mpe.MinPE, max_events: Optional[int] = None) -> int:
-    src_file = SRC_ROOT / str(part) / SRC_FILE
-    dst_file = DST_ROOT / str(part) / DST_FILE
+def ensure_symlinks(src_dir: Path, dst_dir: Path, filenames: List[str]) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for name in filenames:
+        src = src_dir / name
+        dst = dst_dir / name
+        if not src.exists():
+            print(f"[!] Missing symlink target: {src}", flush=True)
+            continue
+        if dst.is_symlink() or dst.exists():
+            if dst.is_symlink() and dst.resolve() == src.resolve():
+                continue
+            dst.unlink()
+        dst.symlink_to(src)
+
+
+def process_partition(
+    part: int,
+    calc: mpe.MinPE,
+    src_root: Path = SRC_ROOT,
+    dst_root: Path = DST_ROOT,
+    src_name: str = SRC_FILE,
+    dst_name: str = DST_FILE,
+    symlink_files: Optional[List[str]] = None,
+    max_events: Optional[int] = None,
+) -> int:
+    src_dir = src_root / str(part)
+    dst_dir = dst_root / str(part)
+    if symlink_files:
+        ensure_symlinks(src_dir, dst_dir, symlink_files)
+    src_file = src_dir / src_name
+    dst_file = dst_dir / dst_name
     if not src_file.exists():
         print(f"[!] Missing source file: {src_file}", flush=True)
         return 0
@@ -186,6 +214,16 @@ def process_partition(part: int, calc: mpe.MinPE, max_events: Optional[int] = No
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--partitions", type=str, required=True, help="e.g. 1 or 1-1000")
+    parser.add_argument("--src-root", type=Path, default=SRC_ROOT)
+    parser.add_argument("--dst-root", type=Path, default=DST_ROOT)
+    parser.add_argument("--src-file", type=str, default=SRC_FILE)
+    parser.add_argument("--dst-file", type=str, default=DST_FILE)
+    parser.add_argument(
+        "--symlink-files",
+        nargs="*",
+        default=None,
+        help="Optional filenames in <src-root>/<part>/ to symlink into <dst-root>/<part>/",
+    )
     parser.add_argument("--max-events", type=int, default=None)
     args = parser.parse_args()
 
@@ -199,7 +237,16 @@ def main():
     t0 = time.time()
     total_ok = 0
     for p in parts:
-        total_ok += process_partition(p, calc, max_events=args.max_events)
+        total_ok += process_partition(
+            p,
+            calc,
+            src_root=args.src_root,
+            dst_root=args.dst_root,
+            src_name=args.src_file,
+            dst_name=args.dst_file,
+            symlink_files=args.symlink_files,
+            max_events=args.max_events,
+        )
     print(f"[*] Done: {total_ok} files across {len(parts)} partition(s) in {time.time() - t0:.1f}s.", flush=True)
 
 

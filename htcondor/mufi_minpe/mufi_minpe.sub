@@ -14,15 +14,15 @@
 base_dir                = /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/mufi_minpe
 initialdir              = $(base_dir)
 
-flavour                 = $(flavour:espresso)
-args_file               = $(args_file:$(base_dir)/args_nu14_volTarget_1000.txt)
+flavour                 = espresso
+args_file               = $(base_dir)/args_nu14_volTarget_1000.txt
 
-src_root                = $(src_root:/eos/user/i/idioniso/snd-numu-charm/data/newP8)
-dst_root                = $(dst_root:/eos/user/i/idioniso/snd-numu-charm/data/newP8_minpe)
+src_root                = /eos/user/i/idioniso/snd-numu-charm/data/newP8
+dst_root                = /eos/user/i/idioniso/snd-numu-charm/data/newP8_minpe
 
 executable              = $(base_dir)/run_mufi_minpe_partition.sh
 arguments               = $(partition) $(src_root) $(dst_root)
-environment             = "FORCE=$(force:0)"
+environment             = "FORCE=0"
 
 output                  = $(base_dir)/out/mufi_minpe_part$(partition)_$(ClusterId)_$(ProcId).out
 error                   = $(base_dir)/err/mufi_minpe_part$(partition)_$(ClusterId)_$(ProcId).err

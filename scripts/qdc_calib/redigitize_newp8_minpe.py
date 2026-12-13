@@ -152,18 +152,28 @@ def redigitize_file(
     has_digi = bool(t_src.GetBranch("Digi_MuFilterHits"))
     has_raw = bool(t_src.GetBranch("Digi_MuFilterHits_Raw"))
 
-    # Clone all other branches without Digi_MuFilterHits to avoid dangling TClonesArray pointers
-    if has_digi:
-        t_src.SetBranchStatus("Digi_MuFilterHits", 0)
-    t_new = t_src.CloneTree(0)
-    if has_digi:
-        t_src.SetBranchStatus("Digi_MuFilterHits", 1)
-
+    # Attach the input hits before cloning: SetBranchAddress on a tree whose clone lacks the
+    # branch segfaults in TTree::SetBranchAddressImp.
     orig_hits = ROOT.TClonesArray("MuFilterHit")
     if has_digi:
         t_src.SetBranchAddress("Digi_MuFilterHits", orig_hits)
     elif has_raw:
         t_src.SetBranchAddress("Digi_MuFilterHits_Raw", orig_hits)
+
+    # Clone all other branches without Digi_MuFilterHits. The branch is split, so its sub-branches
+    # must be disabled too: otherwise CloneTree keeps a copy of the original hits under the same
+    # name, and readers that look the branch up by name get the original hits instead of MinPE.
+    digi_names = []
+    if has_digi:
+        digi_names = ["Digi_MuFilterHits"] + [
+            b.GetName() for b in t_src.GetBranch("Digi_MuFilterHits").GetListOfBranches()]
+        for name in digi_names:
+            t_src.SetBranchStatus(name, 0)
+    t_new = t_src.CloneTree(0)
+    for name in digi_names:
+        t_src.SetBranchStatus(name, 1)
+    if any(b.GetName() == "Digi_MuFilterHits" for b in t_new.GetListOfBranches()):
+        raise RuntimeError("CloneTree kept the original Digi_MuFilterHits branch")
 
     raw_hits = ROOT.TClonesArray("MuFilterHit") if (has_digi and not has_raw) else None
     if raw_hits is not None:
@@ -217,6 +227,14 @@ def redigitize_file(
         return False
     t_chk = f_chk.Get("cbmsim")
     ok_chk = bool(t_chk and t_chk.GetEntries() == n_entries and t_chk.GetBranch("Digi_MuFilterHits"))
+    if ok_chk:
+        # Exactly one Digi_MuFilterHits branch, and reading it by name returns the MinPE hits
+        n_digi = sum(b.GetName() == "Digi_MuFilterHits" for b in t_chk.GetListOfBranches())
+        n_read = t_chk.Draw("Digi_MuFilterHits.fDetectorID", "", "goff") if total_cal > 0 else 0
+        if n_digi != 1 or n_read != total_cal:
+            print(f"[!] Verification failed: {n_digi} Digi_MuFilterHits branches, "
+                  f"{n_read} hits read back vs {total_cal} written: {local_out}", flush=True)
+            ok_chk = False
     f_chk.Close()
     if not ok_chk:
         print(f"[!] Verification failed (missing cbmsim/Digi_MuFilterHits or entry mismatch): {local_out}", flush=True)

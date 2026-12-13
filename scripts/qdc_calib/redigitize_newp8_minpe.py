@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import time
 import zlib
@@ -54,24 +55,38 @@ def parse_partitions(spec: str) -> List[int]:
     return sorted(out)
 
 
-def redigitize_file(src_path: Path, dst_path: Path, calc: mpe.MinPE, max_events: Optional[int] = None) -> bool:
+def redigitize_file(
+    src_path: Path,
+    dst_path: Path,
+    calc: mpe.MinPE,
+    max_events: Optional[int] = None,
+    scratch_dir: Optional[Path] = None,
+) -> bool:
     if not src_path.exists():
-        print(f"[!] Missing source file: {src_path}")
+        print(f"[!] Missing source file: {src_path}", flush=True)
         return False
 
     t0 = time.time()
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(zlib.crc32(str(src_path).encode()))
 
-    f_src = ROOT.TFile.Open(str(src_path), "READ")
+    local_src = src_path
+    local_out = dst_path.parent / f".{dst_path.name}.tmp.{os.getpid()}"
+    if scratch_dir is not None:
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        local_src = scratch_dir / f"{src_path.parent.name}_{src_path.name}"
+        shutil.copy2(src_path, local_src)
+        local_out = scratch_dir / f"{dst_path.parent.name}_{dst_path.name}"
+
+    f_src = ROOT.TFile.Open(str(local_src), "READ")
     if not f_src or f_src.IsZombie():
-        print(f"[!] Cannot open {src_path}")
+        print(f"[!] Cannot open {local_src}", flush=True)
         return False
 
     # Always read latest cycle `cbmsim` (earlier AutoSave cycles can lack Digi_MuFilterHits)
     t_src = f_src.Get("cbmsim")
     if not t_src:
-        print(f"[!] No cbmsim in {src_path}")
+        print(f"[!] No cbmsim in {local_src}", flush=True)
         f_src.Close()
         return False
 
@@ -87,7 +102,11 @@ def redigitize_file(src_path: Path, dst_path: Path, calc: mpe.MinPE, max_events:
     if max_events is not None and max_events > 0:
         n_entries = min(n_entries, max_events)
 
-    f_dst = ROOT.TFile.Open(str(dst_path), "RECREATE")
+    f_dst = ROOT.TFile.Open(str(local_out), "RECREATE")
+    if not f_dst or f_dst.IsZombie():
+        print(f"[!] Cannot open output {local_out}", flush=True)
+        f_src.Close()
+        return False
     f_dst.cd()
 
     for k in f_src.GetListOfKeys():
@@ -167,6 +186,25 @@ def redigitize_file(src_path: Path, dst_path: Path, calc: mpe.MinPE, max_events:
     f_dst.Close()
     f_src.Close()
 
+    # Verify written ROOT file before promoting to final EOS destination
+    f_chk = ROOT.TFile.Open(str(local_out), "READ")
+    if not f_chk or f_chk.IsZombie():
+        print(f"[!] Verification failed (zombie output): {local_out}", flush=True)
+        return False
+    t_chk = f_chk.Get("cbmsim")
+    ok_chk = bool(t_chk and t_chk.GetEntries() == n_entries and t_chk.GetBranch("Digi_MuFilterHits"))
+    f_chk.Close()
+    if not ok_chk:
+        print(f"[!] Verification failed (missing cbmsim/Digi_MuFilterHits or entry mismatch): {local_out}", flush=True)
+        return False
+
+    eos_tmp = dst_path.parent / f".{dst_path.name}.tmp.{os.getpid()}"
+    if scratch_dir is not None:
+        shutil.copy2(local_out, eos_tmp)
+        os.replace(eos_tmp, dst_path)
+    else:
+        os.replace(local_out, dst_path)
+
     elapsed = time.time() - t0
     ret = (100.0 * total_cal / total_orig) if total_orig > 0 else 100.0
     drop_info = f" | dropped={dropped_tracks}" if dropped_tracks else ""
@@ -174,19 +212,22 @@ def redigitize_file(src_path: Path, dst_path: Path, calc: mpe.MinPE, max_events:
     return True
 
 
-def ensure_symlinks(src_dir: Path, dst_dir: Path, filenames: List[str]) -> None:
+def ensure_symlinks(src_dir: Path, dst_dir: Path, filenames: List[str]) -> bool:
     dst_dir.mkdir(parents=True, exist_ok=True)
+    ok = True
     for name in filenames:
         src = src_dir / name
         dst = dst_dir / name
         if not src.exists():
             print(f"[!] Missing symlink target: {src}", flush=True)
+            ok = False
             continue
         if dst.is_symlink() or dst.exists():
             if dst.is_symlink() and dst.resolve() == src.resolve():
                 continue
             dst.unlink()
         dst.symlink_to(src)
+    return ok
 
 
 def process_partition(
@@ -198,17 +239,18 @@ def process_partition(
     dst_name: str = DST_FILE,
     symlink_files: Optional[List[str]] = None,
     max_events: Optional[int] = None,
+    scratch_dir: Optional[Path] = None,
 ) -> int:
     src_dir = src_root / str(part)
     dst_dir = dst_root / str(part)
-    if symlink_files:
-        ensure_symlinks(src_dir, dst_dir, symlink_files)
     src_file = src_dir / src_name
     dst_file = dst_dir / dst_name
     if not src_file.exists():
         print(f"[!] Missing source file: {src_file}", flush=True)
         return 0
-    return 1 if redigitize_file(src_file, dst_file, calc, max_events=max_events) else 0
+    if symlink_files and not ensure_symlinks(src_dir, dst_dir, symlink_files):
+        return 0
+    return 1 if redigitize_file(src_file, dst_file, calc, max_events=max_events, scratch_dir=scratch_dir) else 0
 
 
 def main():
@@ -224,6 +266,7 @@ def main():
         default=None,
         help="Optional filenames in <src-root>/<part>/ to symlink into <dst-root>/<part>/",
     )
+    parser.add_argument("--scratch-dir", type=Path, default=None, help="Local scratch directory for ROOT I/O")
     parser.add_argument("--max-events", type=int, default=None)
     args = parser.parse_args()
 
@@ -246,8 +289,11 @@ def main():
             dst_name=args.dst_file,
             symlink_files=args.symlink_files,
             max_events=args.max_events,
+            scratch_dir=args.scratch_dir,
         )
     print(f"[*] Done: {total_ok} files across {len(parts)} partition(s) in {time.time() - t0:.1f}s.", flush=True)
+    if total_ok != len(parts):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

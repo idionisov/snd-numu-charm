@@ -22,6 +22,14 @@ fi
 SRC_ROOT="${2:-/eos/user/i/idioniso/snd-numu-charm/data/newP8}"
 DST_ROOT="${3:-/eos/user/i/idioniso/snd-numu-charm/data/newP8_minpe}"
 
+# Clean up any unexpanded HTCondor macro strings
+if [[ "${SRC_ROOT}" == \$* ]] || [ -z "${SRC_ROOT}" ]; then
+    SRC_ROOT="/eos/user/i/idioniso/snd-numu-charm/data/newP8"
+fi
+if [[ "${DST_ROOT}" == \$* ]] || [ -z "${DST_ROOT}" ]; then
+    DST_ROOT="/eos/user/i/idioniso/snd-numu-charm/data/newP8_minpe"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="/afs/cern.ch/work/i/idioniso/snd-numu-charm"
 if [ ! -d "$REPO_DIR" ]; then
@@ -57,8 +65,17 @@ if [ "${FORCE:-0}" != "1" ] && [ -f "${DEST_FILE}" ] && [ -s "${DEST_FILE}" ]; t
     fi
 fi
 
-# 2. Run MinPE redigitization + symlinks
-echo " ~ [3/3] Running redigitize_newp8_minpe.py"
+# 2. Local scratch workspace (avoid ROOT I/O directly over EOS FUSE)
+if [ -n "${_CONDOR_SCRATCH_DIR:-}" ] && [ -d "${_CONDOR_SCRATCH_DIR}" ]; then
+    SCRATCH_DIR="${_CONDOR_SCRATCH_DIR}/mufi_minpe_${PARTITION}"
+else
+    SCRATCH_DIR="/tmp/mufi_minpe_${PARTITION}_$$"
+fi
+mkdir -p "${SCRATCH_DIR}"
+trap 'rm -rf "${SCRATCH_DIR}"' EXIT
+
+# 3. Run MinPE redigitization + symlinks
+echo " ~ [3/3] Running redigitize_newp8_minpe.py (scratch=${SCRATCH_DIR})"
 cd "${REPO_DIR}"
 python3 -X faulthandler "${REPO_DIR}/scripts/qdc_calib/redigitize_newp8_minpe.py" \
     --partitions "${PARTITION}" \
@@ -66,6 +83,7 @@ python3 -X faulthandler "${REPO_DIR}/scripts/qdc_calib/redigitize_newp8_minpe.py
     --dst-root "${DST_ROOT}" \
     --src-file "sndLHC.Genie-TGeant4_MCEB_dig.root" \
     --dst-file "sndLHC.Genie-TGeant4_MCEB_digMinPE.root" \
+    --scratch-dir "${SCRATCH_DIR}" \
     --symlink-files \
         "sndLHC.Genie-TGeant4_MCEB.root" \
         "sndLHC.Genie-TGeant4.root" \

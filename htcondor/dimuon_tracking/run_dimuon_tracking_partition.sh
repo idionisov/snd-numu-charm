@@ -84,7 +84,10 @@ else
     export ddfUtils="${DDFUTILS:-/afs/cern.ch/user/i/idioniso/ddfUtils}"
 fi
 
-export PYTHONPATH="${SCRIPT_DIR}:${REPO_DIR}:${SNDSW_SRC}/python:${SNDSW_SRC}/shipLHC/scripts:${SNDSW_ROOT}/python:${ddfUtils}:${PYTHONPATH}"
+# Put the sndsw build selected by sndswEnv.sh (SNDSW_ROOT) ahead of the source checkout
+# (SNDSW_SRC): the checkout may be on an unrelated branch, and its SndlhcMuonReco.py
+# would otherwise shadow the build's tracking code.
+export PYTHONPATH="${SCRIPT_DIR}:${REPO_DIR}:${SNDSW_ROOT}/python:${SNDSW_ROOT}/shipLHC/scripts:${ddfUtils}:${PYTHONPATH}"
 export LD_LIBRARY_PATH="${REPO_DIR}/build/lib:${SNDSW_ROOT}/lib:${LD_LIBRARY_PATH}"
 export SND_CHANNELS_READONLY="${SND_CHANNELS_READONLY:-1}"
 

@@ -145,7 +145,7 @@ def process_single_file_worker(args_tuple):
         reco_muons,
         processor_cfg,
         truth_source,
-    ) = args_tuple
+    ) = args_tuple[:24]  # args_tuple[24] (draw_logo) is read below
 
     import ROOT
     ROOT.gROOT.SetBatch(True)

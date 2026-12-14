@@ -1,0 +1,63 @@
+# ==============================================================================
+# HTCondor Submit File: SND@LHC Stage 5 (MinPE) - Dimuon Tracking & Skimming
+#
+# Same pipeline as htcondor/dimuon_tracking, run on the MinPE redigitization
+# (newP8_minpe) with the dimuon_DS case of config/TrackingParams.xml.
+#
+# Process per partition:
+#   Input  : newP8_minpe/<p>/sndLHC.Genie-TGeant4_MCEB_digMinPE.root
+#   Outputs: newP8_minpe/<p>/sndLHC.Genie-TGeant4_MCEB_digMinPE_2MuTrks_truth.root
+#            ..._2MuTrks_truth_charmDimuonDirect.root
+#            ..._2MuTrks_truth_charmDimuonIndirect.root
+#            event_displays/newP8_MCEB_minpe/partitions/{direct,indirect}/displays_part<p>.root
+#
+# Usage (from lxplus):
+#   ./submit_dimuon_tracking_minpe.sh            # recommended wrapper
+#   condor_submit dimuon_tracking_minpe.sub      # defaults below
+#
+# Settings are plain assignments (HTCondor here does not expand $(var:default)).
+# The wrapper overrides them with `condor_submit -append`, which is applied
+# just before the queue statement.
+# ==============================================================================
+
+base_dir                = /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/dimuon_tracking_minpe
+worker_dir              = /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/dimuon_tracking
+initialdir              = $(base_dir)
+
+flavour                 = longlunch
+args_file               = $(base_dir)/args_nu14_volTarget_1000.txt
+force                   = 0
+skip_displays           = 0
+store_events            = all
+
+input_pattern           = /eos/user/i/idioniso/snd-numu-charm/data/newP8_minpe/%s/sndLHC.Genie-TGeant4_MCEB_digMinPE.root
+output_pattern          = /eos/user/i/idioniso/snd-numu-charm/data/newP8_minpe/%s/sndLHC.Genie-TGeant4_MCEB_digMinPE_2MuTrks_truth.root
+disp_pattern            = /eos/user/i/idioniso/snd-numu-charm/event_displays/newP8_MCEB_minpe/partitions/displays_part%s.root
+
+# The worker is shared with htcondor/dimuon_tracking: it takes all paths as arguments
+executable              = $(worker_dir)/run_dimuon_tracking_partition.sh
+arguments               = $(partition) $(input_pattern) $(output_pattern) $(disp_pattern) $(store_events)
+environment             = "FORCE=$(force) SKIP_DISPLAYS=$(skip_displays)"
+
+output                  = $(base_dir)/out/tracking_minpe_part$(partition)_$(ClusterId)_$(ProcId).out
+error                   = $(base_dir)/err/tracking_minpe_part$(partition)_$(ClusterId)_$(ProcId).err
+log                     = $(base_dir)/log/tracking_minpe_$(ClusterId).log
+
+getenv                  = False
+notification            = Never
+requirements            = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour             = "$(flavour)"
++AccountingGroup        = "group_u_SNDLHC.users"
+MY.JobRequiresAFS       = True
+
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+transfer_input_files    = $(base_dir)/sndswEnv.sh, /afs/cern.ch/user/i/idioniso/ddfUtils
+
+request_cpus            = 1
+request_memory          = 3GB
+request_disk            = 3GB
+max_retries             = 2
+
+queue partition from $(args_file)

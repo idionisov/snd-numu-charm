@@ -313,6 +313,11 @@
      <zCross_max unit="cm"> 425. </zCross_max>
      <delta_zDS3_max unit="cm"> 30. </delta_zDS3_max>
      <z_ds3 unit="cm"> 543. </z_ds3>
+     <!-- DS hit time window: drop DS hits later than t_ref + ds_time_window, t_ref = ds_time_ref_rank-th earliest DS hit.
+          Removes slow shower leakage (neutrons, late secondaries); 0 = off. Held-out Optuna v4 (Dec 2026): Z 0.24 -> 0.32
+          at unchanged other settings (sig eff 0.70 -> 0.67, bkg eff 0.29 -> 0.15). -->
+     <ds_time_window unit="ns"> 5. </ds_time_window>
+     <ds_time_ref_rank> 3 </ds_time_ref_rank>
      <!-- Optional working area constraint: lines are required to cross this plane window -->
      <z_plane unit="cm"> 352. </z_plane>
      <x_area_min unit="cm"> -50. </x_area_min>

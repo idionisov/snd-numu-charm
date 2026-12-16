@@ -32,6 +32,10 @@ LOGO_PATHS = [
     "/cvmfs/sndlhc.cern.ch/SNDLHC-2025/Oct7/sw/slc9_x86-64/sndsw/master-local1/shipLHC/Large__SND_Logo_black_cut.png",
 ]
 
+# MC-truth paths of non-charm muons in the DS and of hadrons crossing the whole DS
+DS_MUON_COLOR = ROOT.TColor.GetColor("#8000C0")  # purple (kViolet+1 is used for K0 intermediates)
+DS_HADRON_COLOR = ROOT.TColor.GetColor("#8B4513")  # brown
+
 PDG_NAMES = {
     14: "#nu_{#mu}",
     -14: "#bar{#nu}_{#mu}",
@@ -819,7 +823,92 @@ class Snd2DEventDisplay:
             pts.sort(key=lambda p: p[2])
             tracks["mu2"] = pts
 
+        tracks["ds_muons"], tracks["ds_hadrons"] = self._find_ds_traversing_tracks(
+            mctrk_source, pt_sources,
+            skip_ids={t[0] for t in (mu1_trk, mu2_trk) if t is not None})
+
         return tracks
+
+        return tracks
+
+    @staticmethod
+    def _is_charm_pdg(pdg: int) -> bool:
+        a = abs(int(pdg))
+        if a < 100:
+            return False
+        if a < 1000:
+            return (a // 100) % 10 == 4     # charmed mesons (D, Ds, charmonium)
+        return (a // 1000) % 10 == 4        # charmed baryons
+
+    def _find_ds_traversing_tracks(self, mctrk_source, pt_sources, skip_ids=()):
+        """MC-truth paths of particles in the DS that are not drawn as mu1/mu2:
+
+        - muons with at least one DS MuFilterPoint and no charm hadron among their ancestors
+        - hadrons with MuFilterPoints in both the first and the last DS plane, i.e. they cross the
+          whole DS without decaying or being absorbed in it
+
+        Each path is [start vertex, SciFi/MuFilter points...] sorted in z. Returns (muons, hadrons) as
+        lists of {"track_id", "pdg", "p", "pts"}.
+        """
+        if not hasattr(mctrk_source, "MCTrack"):
+            return [], []
+        n_tracks = mctrk_source.MCTrack.GetEntries()
+        if n_tracks == 0:
+            return [], []
+
+        ds_planes: Dict[int, set] = {}
+        for src in pt_sources:
+            if hasattr(src, "MuFilterPoint"):
+                for p in src.MuFilterPoint:
+                    det = p.GetDetectorID()
+                    if det // 10000 == 3:
+                        ds_planes.setdefault(p.GetTrackID(), set()).add((det % 10000) // 1000)
+        if not ds_planes:
+            return [], []
+        last_plane = 3  # DS planes 0..3; plane 3 is the last (vertical-only) station
+
+        def from_charm(tid: int) -> bool:
+            seen = set()
+            mid = mctrk_source.MCTrack[tid].GetMotherId()
+            while 0 <= mid < n_tracks and mid not in seen:
+                seen.add(mid)
+                if self._is_charm_pdg(mctrk_source.MCTrack[mid].GetPdgCode()):
+                    return True
+                mid = mctrk_source.MCTrack[mid].GetMotherId()
+            return False
+
+        non_hadrons = {11, 12, 13, 14, 15, 16, 22}
+        muon_ids, hadron_ids = [], []
+        for tid, planes in ds_planes.items():
+            if not (0 <= tid < n_tracks) or tid in skip_ids:
+                continue
+            a = abs(mctrk_source.MCTrack[tid].GetPdgCode())
+            if a == 13:
+                if not from_charm(tid):
+                    muon_ids.append(tid)
+            elif a not in non_hadrons and a > 100 and 0 in planes and last_plane in planes:
+                hadron_ids.append(tid)
+
+        wanted = set(muon_ids) | set(hadron_ids)
+        paths = {tid: [] for tid in wanted}
+        for src in pt_sources:
+            for br in ("ScifiPoint", "MuFilterPoint"):
+                if hasattr(src, br):
+                    for p in getattr(src, br):
+                        tid = p.GetTrackID()
+                        if tid in paths:
+                            paths[tid].append((p.GetX(), p.GetY(), p.GetZ()))
+
+        def build(ids):
+            out = []
+            for tid in sorted(ids):
+                trk = mctrk_source.MCTrack[tid]
+                pts = [(trk.GetStartX(), trk.GetStartY(), trk.GetStartZ())] + paths[tid]
+                pts.sort(key=lambda q: q[2])
+                out.append({"track_id": tid, "pdg": trk.GetPdgCode(), "p": trk.GetP(), "pts": pts})
+            return out
+
+        return build(muon_ids), build(hadron_ids)
 
     def draw_event(
         self,
@@ -1089,6 +1178,27 @@ class Snd2DEventDisplay:
                 pad_yz.cd()
                 mu2_line_yz.Draw("same")
                 track_objs.extend([mu2_line_xz, mu2_line_yz])
+
+            # Non-charm muons in the DS (purple) and hadrons crossing the whole DS (brown)
+            for key, color, style in (("ds_muons", DS_MUON_COLOR, 1), ("ds_hadrons", DS_HADRON_COLOR, 7)):
+                for item in tracks.get(key, []):
+                    pts = item["pts"]
+                    if len(pts) < 2:
+                        continue
+                    l_xz = ROOT.TPolyLine()
+                    l_yz = ROOT.TPolyLine()
+                    for idx_pt, pt in enumerate(pts):
+                        l_xz.SetPoint(idx_pt, pt[2], pt[0])
+                        l_yz.SetPoint(idx_pt, pt[2], pt[1])
+                    for line in (l_xz, l_yz):
+                        line.SetLineColor(color)
+                        line.SetLineWidth(2)
+                        line.SetLineStyle(style)
+                    pad_xz.cd()
+                    l_xz.Draw("same")
+                    pad_yz.cd()
+                    l_yz.Draw("same")
+                    track_objs.extend([l_xz, l_yz])
 
             # Interaction Vertex & Charm Decay Vertex Markers
             vtx = tracks.get("vtx", (0.0, 0.0, -9999.0))
@@ -1395,6 +1505,8 @@ class Snd2DEventDisplay:
                 + (1 if tracks.get("charm") is not None and len(tracks["charm"]) > 1 else 0)
                 + len(intermediate_leg_lines)
                 + (1 if tracks.get("mu2") is not None and len(tracks["mu2"]) > 1 else 0)
+                + (1 if tracks.get("ds_muons") else 0)
+                + (1 if tracks.get("ds_hadrons") else 0)
                 + (1 if vtx[2] > -9000.0 else 0)
                 + (1 if tracks.get("charm_decay") is not None else 0)
                 + (1 if has_idec else 0)
@@ -1443,6 +1555,19 @@ class Snd2DEventDisplay:
                 leg.AddEntry(d_inter, leg_label, "l")
             if tracks.get("mu2") is not None and len(tracks["mu2"]) > 1:
                 leg.AddEntry(d_mu2, "#mu_{2} (Secondary Muon)", "l")
+            d_dsmu = ROOT.TLine()
+            d_dsmu.SetLineColor(DS_MUON_COLOR)
+            d_dsmu.SetLineWidth(2)
+            d_dshad = ROOT.TLine()
+            d_dshad.SetLineColor(DS_HADRON_COLOR)
+            d_dshad.SetLineWidth(2)
+            d_dshad.SetLineStyle(7)
+            truth_leg_markers.extend([d_dsmu, d_dshad])
+            if tracks.get("ds_muons"):
+                leg.AddEntry(d_dsmu, f"Non-charm #mu in DS ({len(tracks['ds_muons'])})", "l")
+            if tracks.get("ds_hadrons"):
+                names = sorted({get_particle_style(it["pdg"])[1] for it in tracks["ds_hadrons"]})
+                leg.AddEntry(d_dshad, f"{', '.join(names)} crossing full DS ({len(tracks['ds_hadrons'])})", "l")
             if vtx[2] > -9000.0:
                 leg.AddEntry(d_vtx, "Primary Interaction Vertex", "p")
             if tracks.get("charm_decay") is not None:

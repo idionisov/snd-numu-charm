@@ -158,6 +158,68 @@ def get_scifi_hit_density(points, x_range: float = 0.5):
     return ret
 
 
+# ---------------------------------------------------------------------------
+# MuFilter hit time coloring
+# ---------------------------------------------------------------------------
+C_LIGHT_CM_NS = 29.9792458
+# Flight-corrected hit time dt = (t - z/c) - t0 [ns] -> color. Forward-going relativistic particles (muons) have
+# the same dt in every plane (dark), backsplash and slow shower leakage arrive late (red -> gold), early hits are blue.
+# Stops are spaced evenly on the legend bar; dt is interpolated linearly between them and clipped at the ends.
+COLOR_MODES = ("split", "time", "qdc", "none")
+TIME_CMAP_STOPS = [
+    (-6.0, "#9ecae1"),
+    (-2.0, "#2171b5"),
+    (0.0, "#111111"),
+    (2.0, "#7f0000"),
+    (5.0, "#d7301f"),
+    (10.0, "#f46d43"),
+    (15.0, "#fdae61"),
+    (25.0, "#e0b000"),
+]
+_TIME_COLOR_CACHE: Dict[int, int] = {}
+_TIME_CMAP_LEVELS = 140
+
+
+def _hex_to_rgb(h: str) -> Tuple[float, float, float]:
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def time_cmap_position(dt: float) -> float:
+    """Position in [0, 1] of dt on the (piecewise-linear, evenly spaced stops) time color bar."""
+    ts = [t for t, _ in TIME_CMAP_STOPS]
+    n = len(ts) - 1
+    if dt <= ts[0]:
+        return 0.0
+    if dt >= ts[-1]:
+        return 1.0
+    for k in range(n):
+        if dt <= ts[k + 1]:
+            return (k + (dt - ts[k]) / (ts[k + 1] - ts[k])) / n
+    return 1.0
+
+
+def time_cmap_color(pos: float) -> int:
+    """ROOT color index for a position in [0, 1] of the time color bar (quantized, cached)."""
+    level = int(round(min(max(pos, 0.0), 1.0) * (_TIME_CMAP_LEVELS - 1)))
+    col = _TIME_COLOR_CACHE.get(level)
+    if col is not None:
+        return col
+    n = len(TIME_CMAP_STOPS) - 1
+    x = level / (_TIME_CMAP_LEVELS - 1) * n
+    k = min(int(x), n - 1)
+    f = x - k
+    c0, c1 = _hex_to_rgb(TIME_CMAP_STOPS[k][1]), _hex_to_rgb(TIME_CMAP_STOPS[k + 1][1])
+    r, g, b = (c0[i] + f * (c1[i] - c0[i]) for i in range(3))
+    col = ROOT.TColor.GetColor(float(r), float(g), float(b))
+    _TIME_COLOR_CACHE[level] = col
+    return col
+
+
+def time_color(dt: float) -> int:
+    return time_cmap_color(time_cmap_position(dt))
+
+
 class Snd2DEventDisplay:
     """
     Self-contained 2D Event Display mimicking the official sndsw EventDisplay_Task look-and-feel.
@@ -178,6 +240,7 @@ class Snd2DEventDisplay:
         max_qdc: float = 3200.0,
         draw_logo: bool = False,
         draw_text: bool = True,
+        mufi_color_mode: str = "split",
     ):
         ROOT.gStyle.SetPalette(ROOT.kViridis)
         self.geo_file = geo_file
@@ -192,6 +255,14 @@ class Snd2DEventDisplay:
         self.max_qdc = max_qdc
         self.draw_logo = draw_logo
         self.draw_text = draw_text
+        # Hit coloring:
+        #   "split" (default): SciFi by hit density, US by QDC, veto and DS by flight-corrected hit time
+        #   "time": SciFi, veto, US and DS all by flight-corrected hit time
+        #   "qdc":  SciFi by density, all MuFilter by QDC;  "none": solid colors
+        if mufi_color_mode not in COLOR_MODES:
+            raise ValueError(f"mufi_color_mode must be one of {COLOR_MODES}, not {mufi_color_mode!r}")
+        self.mufi_color_mode = mufi_color_mode
+        self.prop_speed = {"ds": 14.0, "vus": 15.0, "scifi": 15.0}  # cm/ns, replaced by geometry values
 
         self.geo = None
         self.scifi_mod = None
@@ -251,6 +322,15 @@ class Snd2DEventDisplay:
         self.geo = SndlhcGeo.GeoInterface(self.geo_file)
         self.scifi_mod = self.geo.modules.get("Scifi")
         self.mufilter_mod = self.geo.modules.get("MuFilter")
+        for key, mod, par in (("ds", self.mufilter_mod, "MuFilter/DsPropSpeed"),
+                              ("vus", self.mufilter_mod, "MuFilter/VandUpPropSpeed"),
+                              ("scifi", self.scifi_mod, "Scifi/signalSpeed")):
+            try:
+                v = float(mod.GetConfParF(par))
+                if v > 0:
+                    self.prop_speed[key] = v
+            except Exception:
+                pass
 
         self._setup_detector_node_defs()
 
@@ -355,7 +435,7 @@ class Snd2DEventDisplay:
 
         return drawn_objs
 
-    def _draw_density_and_qdc_legend(self, pad):
+    def _draw_density_and_qdc_legend(self, pad, show_qdc: bool = True):
         """
         Draws hit density (SciFi) and QDC (MuFilter) color scales in the lower panel.
         Matches drawLegend in 2dEventDisplay.py:264-297.
@@ -386,10 +466,12 @@ class Snd2DEventDisplay:
 
             if i < (n_legend_points - 1):
                 text_leg.DrawLatex(x_pos, 0.2, f"{dens_val}")
-                text_leg.DrawLatex(x_pos, 0.0, f"{qdc_val}")
+                if show_qdc:
+                    text_leg.DrawLatex(x_pos, 0.0, f"{qdc_val}")
             else:
                 text_leg.DrawLatex(x_pos, 0.2, f"{dens_val} SciFi hits/cm")
-                text_leg.DrawLatex(x_pos, 0.0, f"{qdc_val} QDC units")
+                if show_qdc:
+                    text_leg.DrawLatex(x_pos, 0.0, f"{qdc_val} QDC units")
 
             # SciFi Density Ellipse matching 2dEventDisplay.py:285-290
             scifi_color_idx = int(float(dens_val) / self.max_density * (n_pal - 1))
@@ -399,6 +481,8 @@ class Snd2DEventDisplay:
             drawn_objs.append(el)
 
             # MuFilter QDC Box matching 2dEventDisplay.py:292-297
+            if not show_qdc:
+                continue
             qdc_color_idx = int(float(qdc_val) / self.max_qdc * (n_pal - 1))
             box = ROOT.TBox(marker_x - 0.05 / 4.0, 0.06 - 0.05, marker_x + 0.05 / 4.0, 0.06 + 0.05)
             box.SetFillColor(palette[qdc_color_idx])
@@ -829,8 +913,6 @@ class Snd2DEventDisplay:
 
         return tracks
 
-        return tracks
-
     @staticmethod
     def _is_charm_pdg(pdg: int) -> bool:
         a = abs(int(pdg))
@@ -909,6 +991,158 @@ class Snd2DEventDisplay:
             return out
 
         return build(muon_ids), build(hadron_ids)
+
+    def _scifi_hit_times(self, tree, is_data: bool) -> Dict[int, float]:
+        """Flight-corrected SciFi hit times t - z/c [ns], keyed by Digi_ScifiHits index.
+
+        The fibre light travel time to the SiPM (vertical fibres: SiPM at end b, horizontal: end a, as in
+        sndScifiHit) is subtracted using the position along the fibre estimated from the other view's hits in
+        the same station (median), else the fibre centre. Data times are in TDC clock cycles (6.25 ns).
+        """
+        if not hasattr(tree, "Digi_ScifiHits"):
+            return {}
+        tdc = 6.25 if is_data else 1.0
+        v = self.prop_speed["scifi"]
+        hits = []
+        other_view: Dict[Tuple[int, bool], List[float]] = {}  # (station, vertical) -> measured coordinate
+        for i_hit, hit in enumerate(tree.Digi_ScifiHits):
+            if hasattr(hit, "isValid") and not hit.isValid():
+                continue
+            det_id = hit.GetDetectorID()
+            self.scifi_mod.GetSiPMPosition(det_id, self._vec_a, self._vec_b)
+            a = (self._vec_a.X(), self._vec_a.Y(), self._vec_a.Z())
+            b = (self._vec_b.X(), self._vec_b.Y(), self._vec_b.Z())
+            vert = bool(hit.isVertical())
+            station = det_id // 1000000
+            other_view.setdefault((station, vert), []).append(a[0] if vert else a[1])
+            t = float(hit.GetTime()) * tdc
+            hits.append((i_hit, station, vert, a, b, t))
+        tc = {}
+        for i_hit, station, vert, a, b, t in hits:
+            length = math.dist(a, b)
+            # vertical fibre (measures x) runs along y, SiPM at b; horizontal (measures y) along x, SiPM at a
+            coords = other_view.get((station, not vert))
+            if vert:
+                pos = float(np.median(coords)) if coords else 0.5 * (a[1] + b[1])
+                d = abs(b[1] - pos)
+            else:
+                pos = float(np.median(coords)) if coords else 0.5 * (a[0] + b[0])
+                d = abs(a[0] - pos)
+            d = min(d, length)
+            tc[i_hit] = t - d / v - 0.5 * (a[2] + b[2]) / C_LIGHT_CM_NS
+        return tc
+
+    @staticmethod
+    def _event_t0(times: List[float], window: float = 2.0) -> Optional[float]:
+        """Reference time of the prompt part of the event: median of the densest `window`-ns cluster of
+        flight-corrected hit times (all subsystems). Forward-going prompt particles (shower core, muons)
+        share one corrected time; this does not rely on a muon reaching the DS."""
+        ts = sorted(t for t in times if math.isfinite(t))
+        if not ts:
+            return None
+        best_lo, best_n, lo = 0, 0, 0
+        for hi in range(len(ts)):
+            while ts[hi] - ts[lo] > window:
+                lo += 1
+            if hi - lo + 1 > best_n:
+                best_lo, best_n = lo, hi - lo + 1
+        return float(np.median(ts[best_lo:best_lo + best_n]))
+
+    def _mufi_hit_times(self, tree, is_data: bool) -> Dict[int, float]:
+        """Flight-corrected MuFilter hit times t - z/c [ns], keyed by Digi_MuFilterHits index.
+
+        Bar time: two-ended bars (veto, US, DS horizontal) use the mean of the two end means minus half the
+        bar's light travel time, which does not depend on where the particle crossed. Single-ended DS
+        vertical bars subtract the travel time from the y position estimated from the DS horizontal hits
+        of the same station (all DS horizontal hits, else the bar centre, as fallback). Data times are in
+        TDC clock cycles (6.25 ns).
+        """
+        if not hasattr(tree, "Digi_MuFilterHits"):
+            return {}
+        tdc = 6.25 if is_data else 1.0
+        bars = []  # (index, system, plane, vertical, a, b, side times)
+        for i_hit, hit in enumerate(tree.Digi_MuFilterHits):
+            if hasattr(hit, "isValid") and not hit.isValid():
+                continue
+            times = {int(ch): float(t) * tdc for ch, t in hit.GetAllTimes()}
+            if not times:
+                continue
+            det_id = hit.GetDetectorID()
+            self.mufilter_mod.GetPosition(det_id, self._vec_a, self._vec_b)
+            a = (self._vec_a.X(), self._vec_a.Y(), self._vec_a.Z())
+            b = (self._vec_b.X(), self._vec_b.Y(), self._vec_b.Z())
+            n_sipm = hit.GetnSiPMs()
+            left = [t for ch, t in times.items() if ch < n_sipm]
+            right = [t for ch, t in times.items() if ch >= n_sipm]
+            bars.append((i_hit, hit.GetSystem(), (det_id % 10000) // 1000, bool(hit.isVertical()),
+                         a, b, hit.GetnSides(), left, right))
+
+        # y estimate per DS station for single-ended (vertical) bars
+        ds_h_y: Dict[int, List[float]] = {}
+        for _, sys_id, plane, vert, a, b, *_ in bars:
+            if sys_id == 3 and not vert:
+                ds_h_y.setdefault(plane, []).append(0.5 * (a[1] + b[1]))
+        all_h_y = [y for ys in ds_h_y.values() for y in ys]
+
+        tc: Dict[int, Tuple[int, float]] = {}
+        for i_hit, sys_id, plane, vert, a, b, n_sides, left, right in bars:
+            v = self.prop_speed["ds"] if sys_id == 3 else self.prop_speed["vus"]
+            length = math.dist(a, b)
+            if n_sides > 1 and left and right:
+                t = 0.5 * (sum(left) / len(left) + sum(right) / len(right)) - 0.5 * length / v
+            else:
+                side = left or right
+                t_side = sum(side) / len(side)
+                if n_sides == 1 and vert:
+                    ys = ds_h_y.get(plane) or all_h_y
+                    y_est = float(np.median(ys)) if ys else 0.5 * (a[1] + b[1])
+                    end = a if left else b
+                    d = min(max(abs(end[1] - y_est), 0.0), length)
+                else:
+                    d = 0.5 * length
+                t = t_side - d / v
+            z = 0.5 * (a[2] + b[2])
+            tc[i_hit] = (sys_id, t - z / C_LIGHT_CM_NS)
+
+        return {i: t for i, (_, t) in tc.items()}
+
+    def _draw_time_legend(self, pad, all_hits: bool = False):
+        """Color bar for the flight-corrected veto / DS hit time, below the SciFi density and US QDC legend."""
+        pad.cd()
+        objs = []
+        pad_leg = ROOT.TPad(f"tlegend_{pad.GetName()}", "time legend", 0.36, 0.10, 0.84, 0.23)
+        pad_leg.SetBorderSize(0)
+        pad_leg.SetFillStyle(4000)
+        pad_leg.Draw()
+        pad_leg.cd()
+        x0, x1, y0, y1 = 0.04, 0.96, 0.42, 0.62
+        n_seg = 120
+        for k in range(n_seg):
+            box = ROOT.TBox(x0 + (x1 - x0) * k / n_seg, y0, x0 + (x1 - x0) * (k + 1) / n_seg, y1)
+            box.SetFillColor(time_cmap_color((k + 0.5) / n_seg))
+            box.SetLineWidth(0)
+            box.Draw()
+            objs.append(box)
+        txt = ROOT.TLatex()
+        txt.SetTextFont(42)
+        txt.SetTextSize(0.20)
+        txt.SetTextAlign(23)
+        n = len(TIME_CMAP_STOPS) - 1
+        for k, (t, _) in enumerate(TIME_CMAP_STOPS):
+            x = x0 + (x1 - x0) * k / n
+            label = f"{t:+.0f}" if t else "0"
+            if k == 0:
+                label = f"#leq{t:.0f}"
+            elif k == n:
+                label = f"#geq{t:.0f}"
+            txt.DrawLatex(x, y0 - 0.04, label)
+        txt.SetTextAlign(21)
+        what = "SciFi / veto / US / DS" if all_hits else "Veto / DS"
+        txt.DrawLatex(0.5 * (x0 + x1), y1 + 0.08,
+                      f"{what} hit time  #Deltat = t #minus z/c #minus t_{{0}}  [ns]   (t_{{0}}: prompt hit cluster)")
+        objs.extend([pad_leg, txt])
+        pad.cd()
+        return objs
 
     def draw_event(
         self,
@@ -996,27 +1230,54 @@ class Snd2DEventDisplay:
         # 1. Draw baseline detectors (original outlines & colors)
         self._draw_detectors(pad_xz, pad_yz)
 
+        # Flight-corrected hit times relative to the prompt hit cluster (t0); SciFi is colored by them in "time" mode
+        event_hit_dt: Dict[int, float] = {}
+        scifi_dt: Dict[int, float] = {}
+        if self.mufi_color_mode in ("split", "time"):
+            is_data = not hasattr(tree, "MCTrack")
+            mufi_tc = self._mufi_hit_times(tree, is_data)
+            scifi_tc = self._scifi_hit_times(tree, is_data)
+            t0 = self._event_t0(list(mufi_tc.values()) + list(scifi_tc.values()))
+            if t0 is not None:
+                event_hit_dt = {k: v - t0 for k, v in mufi_tc.items()}
+                scifi_dt = {k: v - t0 for k, v in scifi_tc.items()}
+
         # 2. Extract SciFi hits and compute hit densities
         scifi_pts_x = []
         scifi_pts_y = []
+        scifi_t_x = []
+        scifi_t_y = []
         if hasattr(tree, "Digi_ScifiHits"):
-            for hit in tree.Digi_ScifiHits:
+            for i_hit, hit in enumerate(tree.Digi_ScifiHits):
                 if hasattr(hit, "isValid") and not hit.isValid():
                     continue
                 det_id = hit.GetDetectorID()
                 self.scifi_mod.GetSiPMPosition(det_id, self._vec_a, self._vec_b)
                 if hit.isVertical():
                     scifi_pts_x.append((self._vec_a.Z(), self._vec_a.X()))
+                    scifi_t_x.append(scifi_dt.get(i_hit))
                 else:
                     scifi_pts_y.append((self._vec_a.Z(), self._vec_a.Y()))
+                    scifi_t_y.append(scifi_dt.get(i_hit))
 
         # Draw SciFi Hits with hit density color coding
         scifi_markers = []
-        for pts, target_pad in [(scifi_pts_x, pad_xz), (scifi_pts_y, pad_yz)]:
+        for pts, pts_dt, target_pad in [(scifi_pts_x, scifi_t_x, pad_xz), (scifi_pts_y, scifi_t_y, pad_yz)]:
             if not pts:
                 continue
             target_pad.cd()
-            if self.color_by_qdc_and_density:
+            if self.mufi_color_mode == "time":
+                # latest hits drawn last (on top); hits without a time in grey
+                order = sorted(range(len(pts)), key=lambda k: -1e9 if pts_dt[k] is None else pts_dt[k])
+                for k in order:
+                    z, coord = pts[k]
+                    el = ROOT.TEllipse(z, coord, 1.5, 1.5)
+                    el.SetFillStyle(1001)
+                    el.SetFillColor(time_color(pts_dt[k]) if pts_dt[k] is not None else ROOT.kGray + 1)
+                    el.SetLineWidth(0)
+                    el.Draw("same")
+                    scifi_markers.append(el)
+            elif self.color_by_qdc_and_density:
                 densities = np.clip(get_scifi_hit_density(pts), 0, self.max_density)
                 # Sort indices so highest density points are drawn last (on top)
                 sorted_indices = np.argsort(densities)
@@ -1045,8 +1306,9 @@ class Snd2DEventDisplay:
         nav = ROOT.gGeoManager.GetCurrentNavigator()
         filled_bars = []
         min_sipm_mult = 1
+        hit_dt = event_hit_dt
         if hasattr(tree, "Digi_MuFilterHits"):
-            for hit in tree.Digi_MuFilterHits:
+            for i_hit, hit in enumerate(tree.Digi_MuFilterHits):
                 if hasattr(hit, "isValid") and not hit.isValid():
                     continue
                 det_id = hit.GetDetectorID()
@@ -1069,7 +1331,12 @@ class Snd2DEventDisplay:
                         if q >= 0:
                             this_qdc += q
 
-                if self.color_by_qdc_and_density:
+                if self.mufi_color_mode == "time" or (self.mufi_color_mode == "split" and sys_id in (1, 3)):
+                    # veto and DS: flight-corrected hit time
+                    dt = hit_dt.get(i_hit)
+                    bar_color = time_color(dt) if dt is not None else ROOT.kGray + 1
+                elif self.mufi_color_mode in ("split", "qdc") and self.color_by_qdc_and_density:
+                    # US (and all MuFilter in "qdc" mode): QDC scale
                     qdc_capped = min(this_qdc, self.max_qdc)
                     qdc_col_idx = int(qdc_capped / self.max_qdc * (n_pal - 1))
                     bar_color = palette[qdc_col_idx]
@@ -1396,8 +1663,11 @@ class Snd2DEventDisplay:
         # 6. Draw Density and QDC Color Scale Legend (Bottom of XZ pad matching 2dEventDisplay.py)
         legend_objs_1 = []
         legend_objs_2 = []
-        if self.color_by_qdc_and_density:
-            legend_objs_1 = self._draw_density_and_qdc_legend(pad_xz)
+        if self.color_by_qdc_and_density and self.mufi_color_mode in ("split", "qdc", "none"):
+            legend_objs_1 = self._draw_density_and_qdc_legend(pad_xz, show_qdc=self.mufi_color_mode != "none")
+        if self.mufi_color_mode in ("split", "time"):
+            # below the detector in the y-z view, where the x-z density / QDC legend does not reach
+            legend_objs_2 = self._draw_time_legend(pad_yz, all_hits=self.mufi_color_mode == "time")
 
         pave_info = None
         leg = None

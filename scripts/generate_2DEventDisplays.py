@@ -145,7 +145,7 @@ def process_single_file_worker(args_tuple):
         reco_muons,
         processor_cfg,
         truth_source,
-    ) = args_tuple[:24]  # args_tuple[24] (draw_logo) is read below
+    ) = args_tuple[:24]  # args_tuple[24] (draw_logo) and [25] (color modes) are read below
 
     import ROOT
     ROOT.gROOT.SetBatch(True)
@@ -303,18 +303,24 @@ def process_single_file_worker(args_tuple):
 
         # Initialize or retrieve cached display engine
         global _WORKER_DISPLAY_CACHE
-        cache_key = f"{geofile_to_use}_{color_by_qdc_and_density}_{max_density}_{max_qdc}"
         draw_logo = args_tuple[24] if len(args_tuple) > 24 else False
-        display = _WORKER_DISPLAY_CACHE.get(cache_key)
-        if display is None:
-            display = Snd2DEventDisplay(
-                geo_file=geofile_to_use,
-                color_by_qdc_and_density=color_by_qdc_and_density,
-                max_density=max_density,
-                max_qdc=max_qdc,
-                draw_logo=draw_logo,
-            )
-            _WORKER_DISPLAY_CACHE[cache_key] = display
+        color_modes = args_tuple[25] if len(args_tuple) > 25 else ("split",)
+        displays = []
+        for mode in color_modes:
+            cache_key = f"{geofile_to_use}_{color_by_qdc_and_density}_{max_density}_{max_qdc}_{mode}"
+            disp = _WORKER_DISPLAY_CACHE.get(cache_key)
+            if disp is None:
+                disp = Snd2DEventDisplay(
+                    geo_file=geofile_to_use,
+                    color_by_qdc_and_density=color_by_qdc_and_density,
+                    max_density=max_density,
+                    max_qdc=max_qdc,
+                    draw_logo=draw_logo,
+                    mufi_color_mode=mode,
+                )
+                _WORKER_DISPLAY_CACHE[cache_key] = disp
+            displays.append((mode, disp))
+        display = displays[0][1]
 
         # Open optional external truth source file if provided
         f_truth = None
@@ -414,24 +420,31 @@ def process_single_file_worker(args_tuple):
                     t_truth.GetEntry(ti)
                     active_truth_tree = t_truth
 
-            canvas = display.draw_event(
-                tree,
-                event_idx=iev,
-                canvas_name=canvas_name,
-                canvas_title=canvas_title,
-                run_number=display_run_id,
-                event_number=event_num,
-                show_mc_truth=mc_truth,
-                draw_reco_tracks=reco_muons,
-                truth_tree=active_truth_tree,
-            )
-
+            # One canvas per color mode, all in the same TDirectory; the first keeps the plain name
             target_tdir = get_or_create_tdirectory(ftemp, target_parts)
-            target_tdir.cd()
-            ROOT.TColor.DefinedColors(1)
-            canvas.Write(canvas_name)
-            ROOT.gROOT.GetListOfCanvases().Remove(canvas)
-            ROOT.SetOwnership(canvas, False)
+            mode_canvases = []
+            for k_mode, (mode, disp) in enumerate(displays):
+                c_name = canvas_name if k_mode == 0 else f"{canvas_name}_{mode}"
+                if active_truth_tree is not None:
+                    t_truth.GetEntry(truth_event_map[event_num])
+                c = disp.draw_event(
+                    tree,
+                    event_idx=iev,
+                    canvas_name=c_name,
+                    canvas_title=canvas_title if k_mode == 0 else f"{canvas_title} [{mode} colors]",
+                    run_number=display_run_id,
+                    event_number=event_num,
+                    show_mc_truth=mc_truth,
+                    draw_reco_tracks=reco_muons,
+                    truth_tree=active_truth_tree,
+                )
+                target_tdir.cd()
+                ROOT.TColor.DefinedColors(1)
+                c.Write(c_name)
+                ROOT.gROOT.GetListOfCanvases().Remove(c)
+                ROOT.SetOwnership(c, False)
+                mode_canvases.append((c_name, c))
+            canvas = mode_canvases[0][1]
 
             result["saved_displays"] += 1
             if mc_truth and split_acceptance:
@@ -444,8 +457,8 @@ def process_single_file_worker(args_tuple):
             if save_images:
                 sub_img_dir = os.path.join(images_dir, *target_parts)
                 os.makedirs(sub_img_dir, exist_ok=True)
-                img_path = os.path.join(sub_img_dir, f"{canvas_name}.png")
-                canvas.Print(img_path)
+                for c_name, c in mode_canvases:
+                    c.Print(os.path.join(sub_img_dir, f"{c_name}.png"))
 
         ftemp.cd()
         ROOT.gROOT.GetListOfColors().Write("ListOfColors", ROOT.TObject.kSingleKey)
@@ -616,6 +629,14 @@ def main():
         help="Disable hit density and QDC color coding, using solid colors instead",
     )
     parser.add_argument(
+        "--color-modes",
+        default=None,
+        help="Comma-separated hit coloring modes, one canvas per mode in the same TDirectory: 'split' = SciFi "
+             "density, US QDC, veto/DS flight-corrected time; 'time' = all hits by time; 'qdc'; 'none'. The first "
+             "mode keeps the plain canvas name, the others get a _<mode> suffix. Default: config "
+             "event_displays.color_modes, else 'split'",
+    )
+    parser.add_argument(
         "--max-density",
         type=int,
         default=None,
@@ -670,6 +691,10 @@ def main():
     color_by_qdc_and_density = not args.no_qdc_density if args.no_qdc_density else bool(disp_cfg.get("color_by_qdc_and_density", True))
     max_density = args.max_density if args.max_density is not None else int(disp_cfg.get("max_density", 40))
     max_qdc = args.max_qdc if args.max_qdc is not None else float(disp_cfg.get("max_qdc", 3200.0))
+    color_modes = [m.strip() for m in (args.color_modes or str(disp_cfg.get("color_modes", "split"))).split(",") if m.strip()]
+    bad = [m for m in color_modes if m not in ("split", "time", "qdc", "none")]
+    if bad or not color_modes:
+        parser.error(f"unknown color mode(s) {bad}; choose from split, time, qdc, none")
 
     # Resolve base TDirectory hierarchy
     if args.tdirectory:
@@ -711,6 +736,7 @@ def main():
     print(f" Filter Candidates:    {'Candidates only (has_candidate=1)' if candidates_only else 'All events'}")
     print(f" Plot Reco Tracks:     {args.reco_muons}")
     print(f" QDC / Density Colors: {color_by_qdc_and_density} (Max Dens: {max_density}, Max QDC: {max_qdc})")
+    print(f" Color Modes:          {', '.join(color_modes)} (one canvas per mode)")
     print(f" Parallel Workers:     {args.jobs}")
     print(f" Save PNG Images:      {save_images}" + (f" -> {images_dir}" if save_images else ""))
     print("=" * 78)
@@ -769,6 +795,7 @@ def main():
             processor_cfg,
             args.truth_source,
             args.draw_logo,
+            tuple(color_modes),
         ))
 
     total_saved = 0

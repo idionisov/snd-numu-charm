@@ -1,0 +1,33 @@
+# ==============================================================================
+# newP8v2: one stage of one partition. Used by every node of newP8v2.dag; the DAG sets
+# stage, partition, flavour, memory and the environment through VARS.
+# Do not condor_submit this file directly: use ./submit_newP8v2_dag.sh
+# ==============================================================================
+
+base_dir                = /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/newP8v2_dag
+
+executable              = $(base_dir)/run_stage.sh
+arguments               = $(stage) $(partition)
+environment             = "$(env_vars)"
+initialdir              = $(base_dir)
+
+output                  = $(base_dir)/out/$(stage)_part$(partition)_$(ClusterId).out
+error                   = $(base_dir)/err/$(stage)_part$(partition)_$(ClusterId).err
+log                     = $(base_dir)/log/newP8v2.log
+
+getenv                  = False
+notification            = Never
+requirements            = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour             = "$(flavour)"
++AccountingGroup        = "group_u_SNDLHC.users"
+MY.JobRequiresAFS       = True
+
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+
+request_cpus            = 1
+request_memory          = $(memory)
+request_disk            = $(disk)
+
+queue

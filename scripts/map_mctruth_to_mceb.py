@@ -44,7 +44,7 @@ import time
 import shutil
 import tempfile
 import argparse
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Sequence, Tuple, Any
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import ROOT
@@ -63,6 +63,9 @@ if os.path.exists(_ddf_path) and _ddf_path not in sys.path:
 # Global worker processor caching
 _worker_processor = None
 _worker_cfg = None
+
+# cbmsim branches replaced by the non-MCEB truth source unless --transplant says otherwise
+DEFAULT_TRANSPLANT: Tuple[str, ...] = ("MCTrack", "ScifiPoint", "MuFilterPoint")
 
 
 def parse_partitions(part_arg: Optional[str]) -> Optional[List[int]]:
@@ -139,12 +142,20 @@ def map_and_transplant_single_file(
     truth_tree_name: str = "mctruth",
     config_path: Optional[str] = None,
     force: bool = False,
+    transplant_branches: Sequence[str] = DEFAULT_TRANSPLANT,
 ) -> Dict[str, Any]:
     """
-    Transplants unpruned cbmsim truth (MCTrack, ScifiPoint, MuFilterPoint) into cbmsim;2
+    Transplants unpruned cbmsim truth (by default MCTrack, ScifiPoint, MuFilterPoint) into cbmsim;2
     and maps/extracts the flat mctruth tree into output_path.
     Stages safely in local /tmp to avoid EOS XRootD update crashes.
+
+    transplant_branches selects which cbmsim branches are replaced by the non-MCEB truth source.
+    Transplanting ScifiPoint/MuFilterPoint undoes the MCEB 25 ns time window for anything that
+    later reads cbmsim (e.g. digitization), so pass ("MCTrack",) before digitizing an MCEB file:
+    MCTrack holds no hit times and keeps the original track indices that the MCEB points refer to.
+    With an empty selection only the mctruth tree is written and cbmsim is left untouched.
     """
+    transplant_branches = tuple(transplant_branches)
     t0 = time.time()
     res = {
         "input_truth": input_truth_path,
@@ -173,7 +184,7 @@ def map_and_transplant_single_file(
         try:
             f_chk = ROOT.TFile.Open(output_path, "READ")
             if f_chk and not f_chk.IsZombie():
-                has_c2 = bool(f_chk.GetKey("cbmsim", 2))
+                has_c2 = bool(f_chk.GetKey("cbmsim", 2)) or not transplant_branches
                 has_truth = bool(f_chk.GetKey(truth_tree_name))
                 f_chk.Close()
                 if has_c2 and has_truth:
@@ -251,7 +262,7 @@ def map_and_transplant_single_file(
         res["total_mceb"] = n_mceb
 
         # Keep everything from input file as is, except the branches to be replaced
-        branches_to_transplant = ["MCTrack", "ScifiPoint", "MuFilterPoint"]
+        branches_to_transplant = list(transplant_branches)
         t_old.SetBranchStatus("*", 1)
         for bname in branches_to_transplant:
             t_old.SetBranchStatus(bname + "*", 0)
@@ -275,17 +286,20 @@ def map_and_transplant_single_file(
         if has_mctrack:
             t_cbm_truth.SetBranchStatus("MCTrack*", 1)
             t_cbm_truth.SetBranchAddress("MCTrack", mc_tracks)
-            t_new.Branch("MCTrack", mc_tracks)
+            if "MCTrack" in branches_to_transplant:
+                t_new.Branch("MCTrack", mc_tracks)
 
         if has_scifi:
             t_cbm_truth.SetBranchStatus("ScifiPoint*", 1)
             t_cbm_truth.SetBranchAddress("ScifiPoint", scifi_pts)
-            t_new.Branch("ScifiPoint", scifi_pts)
+            if "ScifiPoint" in branches_to_transplant:
+                t_new.Branch("ScifiPoint", scifi_pts)
 
         if has_mufilter:
             t_cbm_truth.SetBranchStatus("MuFilterPoint*", 1)
             t_cbm_truth.SetBranchAddress("MuFilterPoint", mufilter_pts)
-            t_new.Branch("MuFilterPoint", mufilter_pts)
+            if "MuFilterPoint" in branches_to_transplant:
+                t_new.Branch("MuFilterPoint", mufilter_pts)
 
         # 3. Setup mctruth tree
         f_up.cd()
@@ -381,14 +395,18 @@ def map_and_transplant_single_file(
                     mufilter_pts.Clear()
                 out_truth.Fill()
 
-            t_new.Fill()
+            if branches_to_transplant:
+                t_new.Fill()
 
-        res["transplanted"] = n_mceb
+        res["transplanted"] = n_mceb if branches_to_transplant else 0
         res["mapped_truth"] = mapped_count
 
         f_up.cd()
         # Write cbmsim;2 preserving cbmsim;1
-        t_new.Write("cbmsim")
+        if branches_to_transplant:
+            t_new.Write("cbmsim")
+        else:
+            t_new.Delete()
         out_truth.Write(truth_tree_name, ROOT.TObject.kOverwrite)
 
         if f_up and f_up.IsOpen():
@@ -419,8 +437,8 @@ def map_and_transplant_single_file(
                 pass
 
 
-def _worker_wrapper(args_tuple: Tuple[str, str, str, str, Optional[str], bool]) -> Dict[str, Any]:
-    in_t, in_m, out_f, tree_name, cfg_p, force = args_tuple
+def _worker_wrapper(args_tuple: Tuple[str, str, str, str, Optional[str], bool, Tuple[str, ...]]) -> Dict[str, Any]:
+    in_t, in_m, out_f, tree_name, cfg_p, force, transplant = args_tuple
     return map_and_transplant_single_file(
         input_truth_path=in_t,
         input_mceb_path=in_m,
@@ -428,7 +446,17 @@ def _worker_wrapper(args_tuple: Tuple[str, str, str, str, Optional[str], bool]) 
         truth_tree_name=tree_name,
         config_path=cfg_p,
         force=force,
+        transplant_branches=transplant,
     )
+
+
+def parse_transplant(spec: str) -> Tuple[str, ...]:
+    """'MCTrack,ScifiPoint' -> ('MCTrack', 'ScifiPoint'); 'none' or '' -> ()."""
+    names = tuple(x.strip() for x in spec.split(",") if x.strip() and x.strip().lower() != "none")
+    bad = [n for n in names if n not in DEFAULT_TRANSPLANT]
+    if bad:
+        raise argparse.ArgumentTypeError(f"unknown branch(es) {bad}; choose from {DEFAULT_TRANSPLANT} or 'none'")
+    return names
 
 
 def main():
@@ -480,6 +508,13 @@ def main():
         help="Number of parallel worker processes for batch mode",
     )
     parser.add_argument(
+        "--transplant",
+        type=parse_transplant,
+        default=DEFAULT_TRANSPLANT,
+        help="Comma-separated cbmsim branches to replace with the non-MCEB truth source, or 'none'. "
+             "Use 'MCTrack' before digitizing an MCEB file: transplanting the points undoes the 25 ns window.",
+    )
+    parser.add_argument(
         "-f", "--force",
         action="store_true",
         help="Force overwrite existing output files (default: skip already completed files)",
@@ -519,7 +554,7 @@ def main():
             in_t = format_partition_path(args.input_truth, p)
             in_m = format_partition_path(args.input_mceb, p)
             out_f = format_partition_path(args.output, p)
-            tasks.append((in_t, in_m, out_f, args.truth_tree, args.config, args.force))
+            tasks.append((in_t, in_m, out_f, args.truth_tree, args.config, args.force, args.transplant))
 
         results = []
         if args.jobs > 1 and len(tasks) > 1:
@@ -597,6 +632,7 @@ def main():
             truth_tree_name=args.truth_tree,
             config_path=args.config,
             force=args.force,
+            transplant_branches=args.transplant,
         )
         if res["status"] in ("ok", "exists"):
             print(f"\n Processing completed ({res['status']}) in {res['elapsed']:.2f}s:")

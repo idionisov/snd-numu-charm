@@ -1,0 +1,197 @@
+#!/bin/bash
+# ==============================================================================
+# newP8v2: one stage of the per-partition chain (run by DAGMan, one node per stage)
+#
+#   sim   : GENIE gst -> Geant4 with the Pythia8 decayer of the sw-numucharm build
+#           -> sndLHC.Genie-TGeant4.root, geofile_full, ship.params
+#   mceb  : MCEventBuilder --saveFirst25nsOnly -> sndLHC.Genie-TGeant4_MCEB.root
+#   truth : mctruth from the raw (pre-MCEB) simulation, matched by MCEventHeader event ID,
+#           written into the MCEB file. Only MCTrack is transplanted (full ancestry, same track
+#           indices); the MCEB ScifiPoint/MuFilterPoint stay, so the 25 ns window is kept.
+#   digi  : run_digiSND.py on the MCEB file -> sndLHC.Genie-TGeant4_MCEB_dig.root
+#   minpe : MinPE MuFilter redigitization -> <minpe>/sndLHC.Genie-TGeant4_MCEB_digMinPE.root
+#   track : dimuon tracking (config/TrackingParams.xml, 5 ns DS window), skims, displays
+#
+# Usage: run_stage.sh <stage> <partition>
+# Environment (all optional):
+#   FORCE=1          rerun even if the stage output exists (default: skip finished stages)
+#   NEVENTS=1000     max. events to simulate per partition
+#   GENIE_PATTERN, OUT_PATTERN, MINPE_PATTERN, DISP_PATTERN   printf patterns with one %s
+#   SKIP_DISPLAYS=1  passed on to the tracking worker
+# ==============================================================================
+set -eo pipefail
+
+STAGE="$1"
+PARTITION="$2"
+if [ -z "${STAGE}" ] || [ -z "${PARTITION}" ]; then
+    echo "Usage: $0 <sim|mceb|truth|digi|minpe|track> <partition>" >&2
+    exit 1
+fi
+
+REPO_DIR="/afs/cern.ch/work/i/idioniso/snd-numu-charm"
+SCRIPT_DIR="${REPO_DIR}/htcondor/newP8v2_dag"
+
+GENIE_PATTERN="${GENIE_PATTERN:-/eos/experiment/sndlhc/MonteCarlo/Neutrinos/Genie/2mmRangeCut/sndlhc_15000fb-1_2022_down/nu14/volume_volTarget/%s}"
+OUT_PATTERN="${OUT_PATTERN:-/eos/user/i/idioniso/snd-numu-charm/data/newP8v2/%s}"
+MINPE_PATTERN="${MINPE_PATTERN:-/eos/user/i/idioniso/snd-numu-charm/data/newP8v2_minpe/%s}"
+DISP_PATTERN="${DISP_PATTERN:-/eos/user/i/idioniso/snd-numu-charm/event_displays/newP8v2_MCEB_minpe/partitions/displays_part%s.root}"
+
+GENIE_DIR=$(printf "${GENIE_PATTERN}" "${PARTITION}")
+OUT_DIR=$(printf "${OUT_PATTERN}" "${PARTITION}")
+MINPE_DIR=$(printf "${MINPE_PATTERN}" "${PARTITION}")
+
+SIM="sndLHC.Genie-TGeant4.root"
+GEO="geofile_full.Genie-TGeant4.root"
+PARAMS="ship.params.Genie-TGeant4.root"
+MCEB="sndLHC.Genie-TGeant4_MCEB.root"
+DIG="sndLHC.Genie-TGeant4_MCEB_dig.root"
+MINPE="sndLHC.Genie-TGeant4_MCEB_digMinPE.root"
+TRACKED="sndLHC.Genie-TGeant4_MCEB_digMinPE_2MuTrks_truth.root"
+
+# ------------------------------------------------------------------ environment
+source "${SCRIPT_DIR}/sndswEnv.sh"
+export PYTHONPATH="${REPO_DIR}:${PYTHONPATH}"
+XRDCP="$(command -v xrdcp || true)"
+[ -z "${XRDCP}" ] && XRDCP="${CVMFS_SW}/XRootD/v5.7.3-local1/bin/xrdcp"
+
+echo " ~ newP8v2 stage '${STAGE}', partition ${PARTITION} on $(hostname) at $(date)"
+echo "   sndsw build : ${SNDSW_ROOT}"
+echo "   output dir  : ${OUT_DIR}"
+
+if [ -n "${_CONDOR_SCRATCH_DIR:-}" ] && [ -d "${_CONDOR_SCRATCH_DIR}" ]; then
+    WORK="${_CONDOR_SCRATCH_DIR}/newP8v2_${STAGE}_${PARTITION}"
+else
+    WORK="$(mktemp -d /tmp/newP8v2_${STAGE}_${PARTITION}_XXXXXX)"
+fi
+mkdir -p "${WORK}"
+trap 'ec=$?; if [ $ec -ne 0 ]; then echo " ~ [FAILURE] exit ${ec}; scratch kept at ${WORK}" >&2; else rm -rf "${WORK}"; fi' EXIT
+cd "${WORK}"
+
+# ------------------------------------------------------------------ helpers
+done_already() {  # done_already <eos file>: skip a finished stage unless FORCE=1
+    if [ "${FORCE:-0}" != "1" ] && [ -s "$1" ]; then
+        echo " ~ [SKIP] $1 exists (FORCE=1 to rerun)"
+        exit 0
+    fi
+}
+
+fetch() {  # fetch <eos file>: copy to the scratch directory
+    [ -s "$1" ] || { echo "ERROR: missing input $1" >&2; exit 2; }
+    cp -f "$1" "${WORK}/"
+}
+
+eos_url() {  # /eos/user/... -> root://eosuser.cern.ch//eos/user/...
+    case "$1" in
+        /eos/user/*) echo "root://eosuser.cern.ch/$1" ;;
+        /eos/experiment/*) echo "root://eospublic.cern.ch/$1" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+put() {  # put <local file> <eos dir>: xrdcp with checksum, then size check
+    local src="$1" dst="$2/$(basename "$1")"
+    mkdir -p "$2"
+    "${XRDCP}" -f -s --cksum adler32 "${src}" "$(eos_url "${dst}")"
+    local a b
+    a=$(stat -c%s "${src}"); b=$(stat -c%s "${dst}" 2>/dev/null || echo 0)
+    if [ "${a}" != "${b}" ]; then
+        echo "ERROR: size mismatch after copy ${src} (${a}) -> ${dst} (${b})" >&2
+        exit 9
+    fi
+    echo " ~ stored ${dst} (${a} B)"
+}
+
+# ------------------------------------------------------------------ stages
+case "${STAGE}" in
+sim)
+    done_already "${OUT_DIR}/${SIM}"
+    GST=$(ls "${GENIE_DIR}"/*gst.root 2>/dev/null | head -n 1 || true)
+    GHEP=$(ls "${GENIE_DIR}"/*ghep.root 2>/dev/null | head -n 1 || true)
+    [ -n "${GST}" ] || { echo "ERROR: no gst file in ${GENIE_DIR}" >&2; exit 2; }
+    fetch "${GST}"
+    echo " ~ decayer: ${CONFIG_DIR}/DecayConfigPy8.C"
+    python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_simSND.py" \
+        --Genie 4 -f "${WORK}/$(basename "${GST}")" -y 2022 -n "${NEVENTS:-1000}" -o "${WORK}" || true
+    for f in "${SIM}" "${GEO}" "${PARAMS}"; do
+        [ -s "${WORK}/${f}" ] || { echo "ERROR: simulation output ${f} missing" >&2; exit 3; }
+    done
+    put "${WORK}/$(basename "${GST}")" "${OUT_DIR}"
+    [ -n "${GHEP}" ] && { fetch "${GHEP}"; put "${WORK}/$(basename "${GHEP}")" "${OUT_DIR}"; }
+    put "${WORK}/${GEO}" "${OUT_DIR}"
+    put "${WORK}/${PARAMS}" "${OUT_DIR}"
+    put "${WORK}/${SIM}" "${OUT_DIR}"   # last: its presence marks the stage as done
+    ;;
+
+mceb)
+    done_already "${OUT_DIR}/${MCEB}"
+    fetch "${OUT_DIR}/${SIM}"; fetch "${OUT_DIR}/${GEO}"
+    python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_MCEventBuilder.py" \
+        -f "${WORK}/${SIM}" -g "${WORK}/${GEO}" -o "${WORK}/${MCEB}" --saveFirst25nsOnly || true
+    [ -s "${WORK}/${MCEB}" ] || { echo "ERROR: MCEventBuilder failed" >&2; exit 4; }
+    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 50
+    put "${WORK}/${MCEB}" "${OUT_DIR}"
+    ;;
+
+truth)
+    # Marker: the truth stage writes the mctruth tree into the MCEB file in place.
+    if [ "${FORCE:-0}" != "1" ] && [ -s "${OUT_DIR}/${MCEB}" ] && python3 - "${OUT_DIR}/${MCEB}" <<'EOF'
+import sys, ROOT
+f = ROOT.TFile.Open(sys.argv[1])
+sys.exit(0 if (f and f.GetKey("mctruth") and f.GetKey("cbmsim", 2)) else 1)
+EOF
+    then
+        echo " ~ [SKIP] ${OUT_DIR}/${MCEB} already has mctruth and cbmsim;2 (FORCE=1 to rerun)"
+        exit 0
+    fi
+    fetch "${OUT_DIR}/${SIM}"; fetch "${OUT_DIR}/${MCEB}"
+    python3 -X faulthandler "${REPO_DIR}/scripts/map_mctruth_to_mceb.py" \
+        -t "${WORK}/${SIM}" -i "${WORK}/${MCEB}" -o "${WORK}/${MCEB}" \
+        -c "${REPO_DIR}/config/mctruth_neutrinos_config.yaml" \
+        --transplant MCTrack -f
+    # the latest cbmsim cycle (read by digitization) must still be time-windowed
+    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 50
+    put "${WORK}/${MCEB}" "${OUT_DIR}"
+    ;;
+
+digi)
+    done_already "${OUT_DIR}/${DIG}"
+    fetch "${OUT_DIR}/${MCEB}"; fetch "${OUT_DIR}/${GEO}"
+    python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_digiSND.py" \
+        -f "${WORK}/${MCEB}" -g "${WORK}/${GEO}" || true
+    [ -s "${WORK}/${DIG}" ] || { echo "ERROR: digitization failed" >&2; exit 5; }
+    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${DIG}" digis --max-span 50
+    put "${WORK}/${DIG}" "${OUT_DIR}"
+    ;;
+
+minpe)
+    done_already "${MINPE_DIR}/${MINPE}"
+    cd "${REPO_DIR}"
+    python3 -X faulthandler "${REPO_DIR}/scripts/qdc_calib/redigitize_newp8_minpe.py" \
+        --partitions "${PARTITION}" \
+        --src-root "$(dirname "${OUT_DIR}")" \
+        --dst-root "$(dirname "${MINPE_DIR}")" \
+        --src-file "${DIG}" \
+        --dst-file "${MINPE}" \
+        --scratch-dir "${WORK}" \
+        --symlink-files "${MCEB}" "${SIM}" "${PARAMS}" "${GEO}" \
+            "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.ghep.root" \
+            "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.gst.root"
+    [ -s "${MINPE_DIR}/${MINPE}" ] || { echo "ERROR: MinPE output missing" >&2; exit 6; }
+    ;;
+
+track)
+    done_already "${MINPE_DIR}/${TRACKED}"
+    # shared worker of htcondor/dimuon_tracking: tracking, charm skims, event displays
+    FORCE=1 SKIP_DISPLAYS="${SKIP_DISPLAYS:-0}" \
+    bash "${REPO_DIR}/htcondor/dimuon_tracking/run_dimuon_tracking_partition.sh" "${PARTITION}" \
+        "${MINPE_PATTERN}/${MINPE}" "${MINPE_PATTERN}/${TRACKED}" "${DISP_PATTERN}" all
+    [ -s "${MINPE_DIR}/${TRACKED}" ] || { echo "ERROR: tracking output missing" >&2; exit 7; }
+    ;;
+
+*)
+    echo "ERROR: unknown stage '${STAGE}'" >&2
+    exit 1
+    ;;
+esac
+
+echo " ~ [SUCCESS] stage '${STAGE}', partition ${PARTITION} at $(date)"

@@ -103,6 +103,7 @@ eos_url() {  # /eos/user/... -> root://eosuser.cern.ch//eos/user/...
 
 eos_size() {  # eos_size <eos path>: file size asked from the EOS server (the worker's /eos fuse view can be stale)
     local url host path
+    case "$1" in /eos/*) ;; *) stat -c%s "$1" 2>/dev/null; return ;; esac   # local path (tests)
     url="$(eos_url "$1")"; host="${url%%//eos/*}"; path="/eos/${url#*//eos/}"
     "${XRDFS}" "${host}" stat "${path}" 2>/dev/null | awk '/Size:/ {print $2}'
 }
@@ -226,27 +227,44 @@ digi)
 
 minpe)
     done_already "${MINPE_DIR}/${MINPE}"
-    LINKS=()   # link only what exists (the official sample has no ship.params)
-    for f in "${MCEB}" "${SIM}" "${PARAMS}" "${GEO}" \
-             "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.ghep.root" \
-             "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.gst.root"; do
-        [ -e "${OUT_DIR}/${f}" ] && LINKS+=("${f}")
-    done
+    # All file transfer by xrdcp: the worker's /eos fuse view can lag behind the DIGI output written
+    # minutes earlier, and large writes through fuse can be truncated. MinPE runs on local copies.
+    SRC_LOCAL="${WORK}/src"; DST_LOCAL="${WORK}/dst"
+    mkdir -p "${SRC_LOCAL}/${PARTITION}" "${DST_LOCAL}/${PARTITION}" "${WORK}/tmp"
+    [ "$(eos_size "${OUT_DIR}/${DIG}")" -gt 0 ] 2>/dev/null || { echo "ERROR: missing input ${OUT_DIR}/${DIG}" >&2; exit 2; }
+    "${XRDCP}" -f -s "$(eos_url "${OUT_DIR}/${DIG}")" "${SRC_LOCAL}/${PARTITION}/${DIG}"
     cd "${REPO_DIR}"
     python3 -X faulthandler "${REPO_DIR}/scripts/qdc_calib/redigitize_newp8_minpe.py" \
         --partitions "${PARTITION}" \
-        --src-root "$(dirname "${OUT_DIR}")" \
-        --dst-root "$(dirname "${MINPE_DIR}")" \
+        --src-root "${SRC_LOCAL}" \
+        --dst-root "${DST_LOCAL}" \
         --src-file "${DIG}" \
         --dst-file "${MINPE}" \
-        --scratch-dir "${WORK}" \
-        --year "${MC_YEAR:-2022}" \
-        --symlink-files "${LINKS[@]}"
-    [ -s "${MINPE_DIR}/${MINPE}" ] || { echo "ERROR: MinPE output missing" >&2; exit 6; }
+        --scratch-dir "${WORK}/tmp" \
+        --year "${MC_YEAR:-2022}"
+    [ -s "${DST_LOCAL}/${PARTITION}/${MINPE}" ] || { echo "ERROR: MinPE output missing" >&2; exit 6; }
+    # links to the inputs next to the MinPE file (only what exists: the official samples have no
+    # ship.params), then the MinPE file itself, whose presence marks the stage as done
+    mkdir -p "${MINPE_DIR}"
+    for f in "${MCEB}" "${SIM}" "${PARAMS}" "${GEO}" \
+             "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.ghep.root" \
+             "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.gst.root"; do
+        if [ -e "${OUT_DIR}/${f}" ] || [ -L "${OUT_DIR}/${f}" ] || [ "$(eos_size "${OUT_DIR}/${f}")" -gt 0 ] 2>/dev/null; then
+            ln -sfn "${OUT_DIR}/${f}" "${MINPE_DIR}/${f}"
+        fi
+    done
+    put "${DST_LOCAL}/${PARTITION}/${MINPE}" "${MINPE_DIR}"
     ;;
 
 track)
     done_already "${MINPE_DIR}/${TRACKED}"
+    # the tracking worker reads its input through /eos fuse: wait until the node sees the MinPE file
+    [ "$(eos_size "${MINPE_DIR}/${MINPE}")" -gt 0 ] 2>/dev/null || { echo "ERROR: missing input ${MINPE_DIR}/${MINPE}" >&2; exit 2; }
+    for i in $(seq 1 60); do
+        [ -s "${MINPE_DIR}/${MINPE}" ] && break
+        echo " ~ waiting for ${MINPE_DIR}/${MINPE} to appear on the /eos mount (${i})"
+        sleep 10
+    done
     # shared worker of htcondor/dimuon_tracking: tracking, charm skims, event displays
     FORCE=1 SKIP_DISPLAYS="${SKIP_DISPLAYS:-0}" \
     bash "${REPO_DIR}/htcondor/dimuon_tracking/run_dimuon_tracking_partition.sh" "${PARTITION}" \

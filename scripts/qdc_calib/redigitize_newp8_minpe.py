@@ -318,7 +318,20 @@ def main():
     parser.add_argument("--max-events", type=int, default=None)
     parser.add_argument("--year", type=int, default=2022,
                         help="detector configuration of the MC production (2024: with Veto plane 2)")
+    parser.add_argument("--geofile", type=str, default="auto",
+                        help="geometry file for the bar positions; 'auto': geofile_full*.root in the first "
+                             "partition's source directory; 'none': nominal positions (Veto about 11 cm off)")
     args = parser.parse_args()
+    parts = parse_partitions(args.partitions)
+
+    geofile = None
+    if args.geofile == "auto":
+        found = sorted((args.src_root / str(parts[0])).glob("geofile_full*.root"))
+        geofile = str(found[0]) if found else None
+        if geofile is None:
+            print(f"[!] no geofile_full*.root in {args.src_root / str(parts[0])}: nominal bar positions", flush=True)
+    elif args.geofile.lower() != "none":
+        geofile = args.geofile
 
     calc = mpe.MinPE(
         year=args.year,
@@ -326,7 +339,10 @@ def main():
         include_dispersion=True,
         k_factors_csv=str(REPO_ROOT / "config/sipm_photoelectron_reduction_factors_v2.csv"),
         frontend="conf_221026_",          # TI18 2022 front end for every year (MinPE default: none for year != 2022)
+        geofile=geofile,
     )
+    if geofile:
+        print(f"[*] bar positions of {len(calc._bar_ends)} bars from {geofile}", flush=True)
     if args.year >= 2024:
         veto_k = [k for (did, _), k in calc._k_factors.items() if did // 10000 == 1 and (did // 1000) % 10 < 2]
         k_med = float(np.median(veto_k))
@@ -338,7 +354,6 @@ def main():
                     n_veto2 += 1
         print(f"[*] year {args.year}: Veto plane 2 k = {k_med:.4f} (median of {len(veto_k)} Veto plane 0-1 "
               f"channels) for {n_veto2} channels", flush=True)
-    parts = parse_partitions(args.partitions)
     t0 = time.time()
     total_ok = 0
     for p in parts:

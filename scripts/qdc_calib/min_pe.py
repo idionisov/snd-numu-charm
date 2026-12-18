@@ -471,6 +471,43 @@ def _pulse_kernel(
     return out
 
 
+def read_bar_ends(geofile: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    End points of every Veto / US / DS bar in a geofile: (did[n], A[n,3], B[n,3]) in cm, from
+    MuFilter::GetPosition (A = end of SiPM side 0: left / top, B = the other end). Bars that the geometry
+    does not hold come back as zeros or invalid paths and are skipped here; MinPE.set_bar_ends also drops
+    any whose length disagrees with the nominal bar length (e.g. Veto plane 2 in the 2022 geometry).
+    """
+    import ROOT
+    ROOT.gROOT.SetBatch(True)
+    import SndlhcGeo
+    old_level = ROOT.gErrorIgnoreLevel
+    ROOT.gErrorIgnoreLevel = ROOT.kFatal          # "Path ... not valid" for bars absent in this geometry
+    try:
+        geo = SndlhcGeo.GeoInterface(geofile)
+        mufi = geo.modules["MuFilter"]
+        a_v, b_v = ROOT.TVector3(), ROOT.TVector3()
+        dids, pa, pb = [], [], []
+        layout = [(1, p, range(7)) for p in range(2)] + [(1, 2, range(8))] + \
+                 [(2, p, range(10)) for p in range(5)] + [(3, p, range(120)) for p in range(4)]
+        for sub, plane, bars in layout:
+            for bar in bars:
+                did = sub * 10000 + plane * 1000 + bar
+                if sub == 3 and plane == 3 and bar < 60:
+                    continue                      # DS plane 4 has vertical bars only
+                try:
+                    mufi.GetPosition(did, a_v, b_v)
+                except Exception:
+                    continue
+                a = (a_v.X(), a_v.Y(), a_v.Z()); b = (b_v.X(), b_v.Y(), b_v.Z())
+                if not np.all(np.isfinite(a + b)) or a == b:
+                    continue
+                dids.append(did); pa.append(a); pb.append(b)
+    finally:
+        ROOT.gErrorIgnoreLevel = old_level
+    return np.array(dids, dtype=int), np.array(pa, dtype=float), np.array(pb, dtype=float)
+
+
 class MinPE:
     """
     MuFilter Optical Transmission and Minimum Photoelectron Model.
@@ -497,6 +534,7 @@ class MinPE:
         tau_in_ns: Optional[float] = None,
         surface_layer: Optional[Tuple[float, float]] = None,
         bar_positions_npz: Optional[str] = None,
+        geofile: Optional[str] = None,
         arrival_model: str = "single",
         tofpet: Optional[TOFPET] = None,
         sipm: Optional[SiPM] = None,
@@ -579,6 +617,10 @@ class MinPE:
             (invert_tofpet_qdc_saturation), so the k-factors derived from data QDC contain the optics only.
         `bar_positions_npz`: optional bar end points (dump_mufi_bar_positions.py) for the exact local frame of each
             bar (centre, axis, tilt) used by the surface layer; without it the nominal axis-aligned box.
+        `geofile`: geometry file of the simulation (geofile_full.*.root). The end points of every bar are read
+            from it once (read_bar_ends) and used for the distance of each MC point to the SiPMs and for the bar
+            frames. Without it (and without geo_interface / bar_positions_npz) nominal positions are used, which
+            are right to a few mm for US / DS but about 11 cm off for the Veto.
         """
         self._geo = geo_interface
         self._mufi = None
@@ -639,8 +681,11 @@ class MinPE:
         self.surface_layer: Optional[Tuple[float, float]] = (
             (float(surface_layer[0]), float(surface_layer[1])) if surface_layer is not None else None)
         self._bar_frames: Dict[int, Tuple[np.ndarray, ...]] = {}
+        self._bar_ends: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
         if bar_positions_npz:
             self.load_bar_positions(bar_positions_npz)
+        if geofile:
+            self.set_bar_ends(*read_bar_ends(geofile))
         if self._geo is not None:
             if hasattr(self._geo, "modules") and "MuFilter" in self._geo.modules:
                 self._mufi = self._geo.modules["MuFilter"]
@@ -1064,7 +1109,10 @@ class MinPE:
 
         xc, yc, zc = 0.0, 0.0, 0.0
         have_geo = False
-        if self._mufi is not None:
+        if det_id in self._bar_ends:
+            xc, yc, zc = (float(v) for v in 0.5 * (self._bar_ends[det_id][0] + self._bar_ends[det_id][1]))
+            have_geo = True
+        elif self._mufi is not None:
             try:
                 import ROOT
                 vl, vr = ROOT.TVector3(), ROOT.TVector3()
@@ -1093,10 +1141,27 @@ class MinPE:
 
     # ------------------------------------------------------------------ surface layer (exploratory)
     def load_bar_positions(self, npz_path: str) -> None:
-        """Local frame of every bar from its end points A, B (dump_mufi_bar_positions.py)."""
+        """Bar end points A, B from a dump_mufi_bar_positions.py npz (see set_bar_ends)."""
         d = np.load(npz_path)
-        for did, a, b in zip(d["did"], d["A"], d["B"]):
-            self._bar_frames[int(did)] = self._make_frame(int(did), np.asarray(a, float), np.asarray(b, float))
+        self.set_bar_ends(d["did"], d["A"], d["B"])
+
+    def set_bar_ends(self, dids: np.ndarray, a_pts: np.ndarray, b_pts: np.ndarray, tol_cm: float = 1.0) -> int:
+        """
+        Use measured bar end points (A = SiPM side 0 end, B = other end, cm) for the SiPM distances, the bar
+        boxes and the local frames. A bar whose A-B length differs from the nominal length by more than tol_cm
+        is skipped (the geometry does not hold it). Returns the number of bars taken.
+        """
+        n = 0
+        for did, a, b in zip(dids, a_pts, b_pts):
+            did = int(did); a = np.asarray(a, float); b = np.asarray(b, float)
+            if not self.is_valid_det_id(did) or abs(float(np.linalg.norm(b - a)) - self.get_bar_length(did)) > tol_cm:
+                continue
+            self._bar_ends[did] = (a, b)
+            self._bar_frames[did] = self._make_frame(did, a, b)
+            if hasattr(self, "_bar_geo_cache"):
+                self._bar_geo_cache.pop(did, None)
+            n += 1
+        return n
 
     def _make_frame(self, det_id: int, a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, ...]:
         """(centre, axis, width direction, thickness direction, half length, half width, half thickness) [cm]."""
@@ -1172,6 +1237,15 @@ class MinPE:
         det_id, x, y, z, _, eloss_mev = self._extract_point_info(point)
         side = self.decode_sipm_side(det_id, sipm_num)
         length = self.get_bar_length(det_id)
+
+        ends = self._bar_ends.get(det_id)
+        if ends is not None:
+            a, b = ends
+            near, far = (a, b) if side in ("left", "top") else (b, a)
+            axis = far - near
+            l_geo = float(np.linalg.norm(axis))
+            d = float(np.dot(np.array([x, y, z]) - near, axis / l_geo))
+            return max(0.0, min(length, d))
 
         if self._mufi is not None:
             try:

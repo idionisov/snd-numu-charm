@@ -233,6 +233,9 @@ minpe)
     mkdir -p "${SRC_LOCAL}/${PARTITION}" "${DST_LOCAL}/${PARTITION}" "${WORK}/tmp"
     [ "$(eos_size "${OUT_DIR}/${DIG}")" -gt 0 ] 2>/dev/null || { echo "ERROR: missing input ${OUT_DIR}/${DIG}" >&2; exit 2; }
     "${XRDCP}" -f -s "$(eos_url "${OUT_DIR}/${DIG}")" "${SRC_LOCAL}/${PARTITION}/${DIG}"
+    # bar positions for MinPE from the simulation's geometry (a link made by SIM long ago: fuse sees it)
+    GEO_REAL="$(readlink -f "${OUT_DIR}/${GEO}" 2>/dev/null || true)"
+    [ -n "${GEO_REAL}" ] && [ -s "${GEO_REAL}" ] || { echo "ERROR: missing geofile ${OUT_DIR}/${GEO}" >&2; exit 2; }
     cd "${REPO_DIR}"
     python3 -X faulthandler "${REPO_DIR}/scripts/qdc_calib/redigitize_newp8_minpe.py" \
         --partitions "${PARTITION}" \
@@ -241,7 +244,8 @@ minpe)
         --src-file "${DIG}" \
         --dst-file "${MINPE}" \
         --scratch-dir "${WORK}/tmp" \
-        --year "${MC_YEAR:-2022}"
+        --year "${MC_YEAR:-2022}" \
+        --geofile "${GEO_REAL}"
     [ -s "${DST_LOCAL}/${PARTITION}/${MINPE}" ] || { echo "ERROR: MinPE output missing" >&2; exit 6; }
     # links to the inputs next to the MinPE file (only what exists: the official samples have no
     # ship.params), then the MinPE file itself, whose presence marks the stage as done

@@ -1,0 +1,40 @@
+# ==============================================================================
+# SND@LHC: Passing Muon MCTruth configuration for the 50e6 pp productions (2024_pp, 2025_pp)
+# mc_weight = MCTrack[0].GetWeight() * pmu_pot_scale / pmu_sim_pp = weight * 1.6e6: events per 1 fb^-1
+# ==============================================================================
+
+sample_type: "passing_muon"
+pmu_pot_scale: 8.0e13   # 80 * 1e12
+pmu_sim_pp: 5.0e7       # 50e6
+
+input:
+  file_pattern: ""        # set on the command line (-t / -i)
+  tree_name: "cbmsim"
+  max_files: -1
+
+output:
+  output_pattern: ""      # set on the command line (-o)
+  truth_tree_name: "mctruth"
+  store_in_cbmsim: false
+  symlink_input_root_files: false
+
+channels:
+  lookup_table_file: "config/interaction_channels.json"
+  auto_register: true
+
+performance:
+  threads: 1
+
+processor:
+  target_z_min: 260.0
+  target_z_max: 360.0
+  fid_x_min: -60.0
+  fid_x_max: -0.0
+  fid_y_min: 3.0
+  fid_y_max: 63.0
+  fiducial_margin: 0.0
+  min_lepton_momentum: 0.0
+  max_charm_flight_distance: 100.0
+  weight_scale: 1.0
+  min_ds_points: 3
+  require_direct_charm_decay: true

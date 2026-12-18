@@ -47,6 +47,7 @@ import argparse
 from typing import Dict, List, Optional, Sequence, Tuple, Any
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
+import numpy as np
 import ROOT
 ROOT.gROOT.SetBatch(True)
 
@@ -143,6 +144,7 @@ def map_and_transplant_single_file(
     config_path: Optional[str] = None,
     force: bool = False,
     transplant_branches: Sequence[str] = DEFAULT_TRANSPLANT,
+    truth_entry_range: Optional[Tuple[int, int]] = None,
 ) -> Dict[str, Any]:
     """
     Transplants unpruned cbmsim truth (by default MCTrack, ScifiPoint, MuFilterPoint) into cbmsim;2
@@ -154,6 +156,15 @@ def map_and_transplant_single_file(
     later reads cbmsim (e.g. digitization), so pass ("MCTrack",) before digitizing an MCEB file:
     MCTrack holds no hit times and keeps the original track indices that the MCEB points refer to.
     With an empty selection only the mctruth tree is written and cbmsim is left untouched.
+
+    MCEB events are matched to truth entries by event ID. Event IDs need not be unique (the FLUKA
+    passing-muon productions repeat them up to ~30 times), so an ID maps to all its entries. A
+    repeated ID is resolved by the hits: the MCEB event's MuFilterPoint/ScifiPoint (detector ID and
+    position) must all be found among the candidate's points (MCEB copies a subset of them; MCEB
+    files carry no MCTrack). Candidates are taken in file order, each used once; an event without
+    points (most passing muons miss the detector) cannot be resolved and takes the first unused one.
+    truth_entry_range=(first, n) restricts the truth entries to [first, first + n): the entry range
+    the MCEB file was built from (run_MCEventBuilder.py -i first -n n).
     """
     transplant_branches = tuple(transplant_branches)
     t0 = time.time()
@@ -217,11 +228,27 @@ def map_and_transplant_single_file(
     t_cbm_truth.SetBranchStatus("EventHeader*", 1)
     t_cbm_truth.SetBranchStatus("MCEventHeader*", 1)
 
-    event_map: Dict[int, int] = {}
-    for i in range(t_cbm_truth.GetEntries()):
+    n_truth = t_cbm_truth.GetEntries()
+    lo, hi = 0, n_truth
+    if truth_entry_range is not None:
+        lo = max(0, int(truth_entry_range[0]))
+        hi = min(n_truth, lo + int(truth_entry_range[1])) if truth_entry_range[1] > 0 else n_truth
+    event_map: Dict[int, List[int]] = {}
+    for i in range(lo, hi):
         t_cbm_truth.GetEntry(i)
         ev_num = _get_event_number(t_cbm_truth, i)
-        event_map[ev_num] = i
+        event_map.setdefault(ev_num, []).append(i)
+
+    def _point_keys(*arrays):
+        """{(detector ID, x, y, z)} of the points in the given TClonesArrays (positions to 1 um)."""
+        keys = set()
+        for arr in arrays:
+            if arr is None:
+                continue
+            for k in range(arr.GetEntriesFast()):
+                pt = arr.At(k)
+                keys.add((pt.GetDetectorID(), round(pt.GetX(), 4), round(pt.GetY(), 4), round(pt.GetZ(), 4)))
+        return keys
 
     # Check whether truth file already has pre-computed mctruth tree
     t_precomputed_truth = None
@@ -260,6 +287,7 @@ def map_and_transplant_single_file(
 
         n_mceb = t_old.GetEntries()
         res["total_mceb"] = n_mceb
+        used_truth: set = set()
 
         # Keep everything from input file as is, except the branches to be replaced
         branches_to_transplant = list(transplant_branches)
@@ -343,7 +371,27 @@ def map_and_transplant_single_file(
             t_old.GetEntry(j)
             ev_num = _get_event_number(t_old, j)
 
-            truth_idx = event_map.get(ev_num, None)
+            cands = event_map.get(ev_num)
+            truth_idx = None
+            if cands:
+                free = [c for c in cands if c not in used_truth] or cands
+                truth_idx = free[0]
+                if len(free) > 1:                    # repeated event ID: find the entry holding these hits
+                    mceb_keys = _point_keys(getattr(t_old, "MuFilterPoint", None), getattr(t_old, "ScifiPoint", None))
+                    match = None
+                    for c in free:
+                        t_cbm_truth.GetEntry(c)
+                        if mceb_keys and mceb_keys <= _point_keys(mufilter_pts, scifi_pts):
+                            match = c
+                            break
+                    last_truth_idx = -1          # the probing moved the truth tree: reload below
+                    if match is not None:
+                        truth_idx = match
+                    elif mceb_keys:                  # hits that no candidate holds
+                        res["ambiguous"] = res.get("ambiguous", 0) + 1
+                    # an event without points cannot be told apart (and cannot pass any selection):
+                    # it takes the first unused candidate
+                used_truth.add(truth_idx)
             if truth_idx is not None:
                 if truth_idx != last_truth_idx:
                     t_cbm_truth.GetEntry(truth_idx)
@@ -519,6 +567,12 @@ def main():
         action="store_true",
         help="Force overwrite existing output files (default: skip already completed files)",
     )
+    parser.add_argument(
+        "--truth-entry-range",
+        nargs=2, type=int, metavar=("FIRST", "N"), default=None,
+        help="Single-file mode: match only truth entries [FIRST, FIRST+N), the range the MCEB file was "
+             "built from (run_MCEventBuilder.py -i FIRST -n N); needed for passing-muon productions",
+    )
 
     args = parser.parse_args()
 
@@ -632,12 +686,15 @@ def main():
             truth_tree_name=args.truth_tree,
             config_path=args.config,
             force=args.force,
+            truth_entry_range=tuple(args.truth_entry_range) if args.truth_entry_range else None,
             transplant_branches=args.transplant,
         )
         if res["status"] in ("ok", "exists"):
             print(f"\n Processing completed ({res['status']}) in {res['elapsed']:.2f}s:")
             print(f"   MCEB Events  : {res['total_mceb']}")
             print(f"   Mapped Truth : {res['mapped_truth']}")
+            if res.get("ambiguous"):
+                print(f"   WARNING      : {res['ambiguous']} events with hits and a repeated event ID not matched by their points")
             print(f"   Output File  : {res['output']}")
             print("=" * 80)
         else:

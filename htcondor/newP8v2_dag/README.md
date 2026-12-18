@@ -10,6 +10,8 @@ partitions run in parallel. Samples (`--sample`):
 | `nu14_official` | links the official central simulation in `/eos/experiment/sndlhc/MonteCarlo/Neutrinos/Genie/2mmRangeCut/sndlhc_15000fb-1_2022_down/nu14/volume_volTarget/<p>` | `data/sndlhc_15000fb-1_2022_down_nu14_volume_volTarget{,_minpe}`, `event_displays/sndlhc_15000fb-1_2022_down_nu14_volume_volTarget_MCEB_minpe` |
 | `nu12_official` | the same for the official ν_e simulation (`.../2022_down/nu12/volume_volTarget/<p>`, partitions 1-1000): a background sample | `data/sndlhc_15000fb-1_2022_down_nu12_volume_volTarget{,_minpe}`, `event_displays/sndlhc_15000fb-1_2022_down_nu12_volume_volTarget_MCEB_minpe` |
 | `nu14_official_2024`, `nu12_official_2024` | the 2024_up productions (`.../sndlhc_15000fb-1_2024_up/nu1X/volume_volTarget/<p>`, partitions 1-1000); MinPE with `--year 2024` | `data/sndlhc_15000fb-1_2024_up_nu1X_volume_volTarget{,_minpe}`, `event_displays/sndlhc_15000fb-1_2024_up_nu1X_volume_volTarget_MCEB_minpe` |
+| `pmu2022`, `pmu2024`, `pmu2025` | the official passing-muon (FLUKA) productions `MuonBackground/muons_down/2mmRangecut/2022_pp`, `muons_up/2024_pp/2mmRangeCut`, `muons_horizontal/2025_pp/2mmRangeCut`: one large simulation each, processed in chunks (see below) | `data/pmu_2022_down{,_minpe}`, `data/pmu_2024_up{,_minpe}`, `data/pmu_2025_horizontal{,_minpe}` |
+| `nu1X_official_2025_120urad`, `nu1X_official_2025_160urad` | the 2025 productions (`.../2025/sndlhc_15000fb-1_2025_{120,160}urad/nu1X/volume_volTarget/<p>`, partitions 1-1000); MinPE with `--year 2025` | `data/sndlhc_15000fb-1_2025_{120,160}urad_nu1X_volume_volTarget{,_minpe}`, `event_displays/..._MCEB_minpe` |
 
 All later nodes are identical for both samples. The table below uses the newP8v2 paths.
 
@@ -46,15 +48,26 @@ cd /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/newP8v2_dag
 ./submit_newP8v2_dag.sh --sample nu12_official        # official nu_e sim, all partitions (separate DAG)
 ./submit_newP8v2_dag.sh --sample nu14_official_2024   # 2024_up productions, one DAG each
 ./submit_newP8v2_dag.sh --sample nu12_official_2024
+./submit_newP8v2_dag.sh --sample nu14_official_2025_120urad   # and nu12_..., and _160urad
 condor_q -dag -batch
-./status_newP8v2.sh [newP8v2|nu14_official|nu12_official|nu14_official_2024|nu12_official_2024]
+./status_newP8v2.sh <sample>
 ```
 Options (passed to `make_dag.sh`): `--sample`, `-p` range or list, `-a` args file, `-n` max events per
 partition (newP8v2 only), `--force` (rerun stages whose outputs exist), `--skip-displays`.
 The DAG of each sample is `<sample>.dag` (DAGMan batch name = sample); they can run at the same time.
 The official 2022_down production covers the 2022-2023 running (README: year 2022); there is no separate 2023 sample.
 
-MinPE and the year: the 2024 samples are redigitized with `--year 2024`, which keeps the third Veto plane
+Passing muons (`pmu*`): each production is a single simulation file (2-4.6 GB), so it is split into
+chunks of `--chunk-events` raw events (default 10000); partition `p` of the DAG is chunk `p`, and the
+chunk count follows from the number of raw events (hard-coded in `make_dag.sh`). SIM links the full
+simulation and geofile into every chunk directory (`sndLHC.Ntuple-TGeant4.root`), MCEB reads only entries
+`[(p-1)*N, p*N)` of it in place (`run_MCEventBuilder.py -i -n`), and TRUTH matches the chunk's events
+in the full file by event ID; everything after works on the chunk alone. The mctruth tree carries
+`mc_weight = MCTrack[0].GetWeight() * pot_scale / sim_pp`, the expected events per 1 fb^-1:
+x 8e5 for 2022 (`config/mctruth_pmu2022_config.yaml`, 100e6 pp) and x 1.6e6 for 2024 and 2025
+(`config/mctruth_pmu_50e6pp_config.yaml`, 50e6 pp). Scale by the luminosity in fb^-1.
+
+MinPE and the year: the 2024 and 2025 samples are redigitized with `--year 2024` / `--year 2025`, which keeps the third Veto plane
 (det_id 12000-12006; MinPE drops it for year < 2024). The response stays the TI18 2022 one for all samples
 (front end `conf_221026_`, run 4958-5408 k-factors); Veto plane 2 has no 2022 calibration, so its channels
 get the median k of Veto planes 0-1 and the nominal front end.

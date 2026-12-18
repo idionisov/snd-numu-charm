@@ -22,6 +22,11 @@
 #   SIM_SOURCE_PATTERN  directory pattern of an existing simulation to link instead of simulating
 #   SKIP_DISPLAYS=1  passed on to the tracking worker
 #   MC_YEAR=2022     detector configuration for the MinPE step (2024: Veto plane 2 present)
+#   FILE_STEM=Genie-TGeant4   file names sndLHC.<stem>.root, sndLHC.<stem>_MCEB.root, ... (PMU: Ntuple-TGeant4)
+#   TRUTH_CONFIG=config/mctruth_neutrinos_config.yaml   mctruth processor and event weights
+#   PMU samples (one large simulation file, processed in chunks; "partition" p = chunk p, 1-based):
+#   PMU_RAW, PMU_GEO  the official simulation and geofile; sim links them into every chunk directory
+#   CHUNK_EVENTS      raw events per chunk: mceb runs on entries [(p-1)*CHUNK_EVENTS, p*CHUNK_EVENTS)
 # ==============================================================================
 set -eo pipefail
 
@@ -44,19 +49,23 @@ GENIE_DIR=$(printf "${GENIE_PATTERN}" "${PARTITION}")
 OUT_DIR=$(printf "${OUT_PATTERN}" "${PARTITION}")
 MINPE_DIR=$(printf "${MINPE_PATTERN}" "${PARTITION}")
 
-SIM="sndLHC.Genie-TGeant4.root"
-GEO="geofile_full.Genie-TGeant4.root"
-PARAMS="ship.params.Genie-TGeant4.root"
-MCEB="sndLHC.Genie-TGeant4_MCEB.root"
-DIG="sndLHC.Genie-TGeant4_MCEB_dig.root"
-MINPE="sndLHC.Genie-TGeant4_MCEB_digMinPE.root"
-TRACKED="sndLHC.Genie-TGeant4_MCEB_digMinPE_2MuTrks_truth.root"
+FILE_STEM="${FILE_STEM:-Genie-TGeant4}"
+SIM="sndLHC.${FILE_STEM}.root"
+GEO="geofile_full.${FILE_STEM}.root"
+PARAMS="ship.params.${FILE_STEM}.root"
+MCEB="sndLHC.${FILE_STEM}_MCEB.root"
+DIG="sndLHC.${FILE_STEM}_MCEB_dig.root"
+MINPE="sndLHC.${FILE_STEM}_MCEB_digMinPE.root"
+TRACKED="sndLHC.${FILE_STEM}_MCEB_digMinPE_2MuTrks_truth.root"
+TRUTH_CONFIG="${TRUTH_CONFIG:-config/mctruth_neutrinos_config.yaml}"
 
 # ------------------------------------------------------------------ environment
 source "${SCRIPT_DIR}/sndswEnv.sh"
 export PYTHONPATH="${REPO_DIR}:${PYTHONPATH}"
 XRDCP="$(command -v xrdcp || true)"
 [ -z "${XRDCP}" ] && XRDCP="${CVMFS_SW}/XRootD/v5.7.3-local1/bin/xrdcp"
+XRDFS="$(command -v xrdfs || true)"
+[ -z "${XRDFS}" ] && XRDFS="${CVMFS_SW}/XRootD/v5.7.3-local1/bin/xrdfs"
 
 echo " ~ newP8v2 stage '${STAGE}', partition ${PARTITION} on $(hostname) at $(date)"
 echo "   sndsw build : ${SNDSW_ROOT}"
@@ -73,7 +82,7 @@ cd "${WORK}"
 
 # ------------------------------------------------------------------ helpers
 done_already() {  # done_already <eos file>: skip a finished stage unless FORCE=1
-    if [ "${FORCE:-0}" != "1" ] && [ -s "$1" ]; then
+    if [ "${FORCE:-0}" != "1" ] && { [ -s "$1" ] || [ "$(eos_size "$1")" -gt 0 ] 2>/dev/null; }; then
         echo " ~ [SKIP] $1 exists (FORCE=1 to rerun)"
         exit 0
     fi
@@ -92,14 +101,19 @@ eos_url() {  # /eos/user/... -> root://eosuser.cern.ch//eos/user/...
     esac
 }
 
-put() {  # put <local file> <eos dir>: xrdcp with checksum, then size check
+eos_size() {  # eos_size <eos path>: file size asked from the EOS server (the worker's /eos fuse view can be stale)
+    local url host path
+    url="$(eos_url "$1")"; host="${url%%//eos/*}"; path="/eos/${url#*//eos/}"
+    "${XRDFS}" "${host}" stat "${path}" 2>/dev/null | awk '/Size:/ {print $2}'
+}
+
+put() {  # put <local file> <eos dir>: xrdcp with checksum (verified by xrdcp), then size check on the server
     local src="$1" dst="$2/$(basename "$1")"
-    mkdir -p "$2"
-    "${XRDCP}" -f -s --cksum adler32 "${src}" "$(eos_url "${dst}")"
+    "${XRDCP}" -f -s --path --cksum adler32 "${src}" "$(eos_url "${dst}")"
     local a b
-    a=$(stat -c%s "${src}"); b=$(stat -c%s "${dst}" 2>/dev/null || echo 0)
+    a=$(stat -c%s "${src}"); b=$(eos_size "${dst}")
     if [ "${a}" != "${b}" ]; then
-        echo "ERROR: size mismatch after copy ${src} (${a}) -> ${dst} (${b})" >&2
+        echo "ERROR: size mismatch after copy ${src} (${a}) -> ${dst} (${b:-not found})" >&2
         exit 9
     fi
     echo " ~ stored ${dst} (${a} B)"
@@ -109,6 +123,16 @@ put() {  # put <local file> <eos dir>: xrdcp with checksum, then size check
 case "${STAGE}" in
 sim)
     done_already "${OUT_DIR}/${SIM}"
+    if [ -n "${PMU_RAW:-}" ]; then
+        # PMU chunk: link the full official simulation; mceb reads only this chunk's entries
+        [ -s "${PMU_RAW}" ] && [ -s "${PMU_GEO}" ] || { echo "ERROR: missing ${PMU_RAW} or ${PMU_GEO}" >&2; exit 2; }
+        mkdir -p "${OUT_DIR}"
+        ln -sfn "${PMU_GEO}" "${OUT_DIR}/${GEO}"
+        ln -sfn "${PMU_RAW}" "${OUT_DIR}/${SIM}"     # last: marks the stage as done
+        echo " ~ linked ${OUT_DIR}/{${GEO},${SIM}} -> ${PMU_RAW%/*}"
+        echo " ~ [SUCCESS] stage 'sim' (PMU chunk ${PARTITION}) at $(date)"
+        exit 0
+    fi
     if [ -n "${SIM_SOURCE_PATTERN:-}" ]; then
         SRC_DIR=$(printf "${SIM_SOURCE_PATTERN}" "${PARTITION}")
         [ -s "${SRC_DIR}/${SIM}" ] && [ -s "${SRC_DIR}/${GEO}" ] || { echo "ERROR: no simulation in ${SRC_DIR}" >&2; exit 2; }
@@ -141,9 +165,19 @@ sim)
 
 mceb)
     done_already "${OUT_DIR}/${MCEB}"
-    fetch "${OUT_DIR}/${SIM}"; fetch "${OUT_DIR}/${GEO}"
+    fetch "${OUT_DIR}/${GEO}"
+    if [ -n "${CHUNK_EVENTS:-}" ]; then
+        # PMU chunk: read the GB-size simulation in place, only entries of this chunk
+        SIM_IN="$(readlink -f "${OUT_DIR}/${SIM}")"
+        RANGE=(-i $(( (PARTITION - 1) * CHUNK_EVENTS )) -n "${CHUNK_EVENTS}")
+        echo " ~ chunk ${PARTITION}: entries ${RANGE[1]} .. $(( PARTITION * CHUNK_EVENTS - 1 )) of ${SIM_IN}"
+    else
+        fetch "${OUT_DIR}/${SIM}"
+        SIM_IN="${WORK}/${SIM}"
+        RANGE=()
+    fi
     python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_MCEventBuilder.py" \
-        -f "${WORK}/${SIM}" -g "${WORK}/${GEO}" -o "${WORK}/${MCEB}" --saveFirst25nsOnly || true
+        -f "${SIM_IN}" -g "${WORK}/${GEO}" -o "${WORK}/${MCEB}" "${RANGE[@]}" --saveFirst25nsOnly || true
     [ -s "${WORK}/${MCEB}" ] || { echo "ERROR: MCEventBuilder failed" >&2; exit 4; }
     python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 40
     put "${WORK}/${MCEB}" "${OUT_DIR}"
@@ -160,11 +194,21 @@ EOF
         echo " ~ [SKIP] ${OUT_DIR}/${MCEB} already has mctruth and cbmsim;2 (FORCE=1 to rerun)"
         exit 0
     fi
-    fetch "${OUT_DIR}/${SIM}"; fetch "${OUT_DIR}/${MCEB}"
+    fetch "${OUT_DIR}/${MCEB}"
+    if [ -n "${CHUNK_EVENTS:-}" ]; then
+        # PMU: read in place; event IDs repeat in these files, so match only within this chunk's
+        # entries (the MCEB range) and resolve repeated IDs by the primary track
+        TRUTH_IN="$(readlink -f "${OUT_DIR}/${SIM}")"
+        TRUTH_RANGE=(--truth-entry-range $(( (PARTITION - 1) * CHUNK_EVENTS )) "${CHUNK_EVENTS}")
+    else
+        fetch "${OUT_DIR}/${SIM}"
+        TRUTH_IN="${WORK}/${SIM}"
+        TRUTH_RANGE=()
+    fi
     python3 -X faulthandler "${REPO_DIR}/scripts/map_mctruth_to_mceb.py" \
-        -t "${WORK}/${SIM}" -i "${WORK}/${MCEB}" -o "${WORK}/${MCEB}" \
-        -c "${REPO_DIR}/config/mctruth_neutrinos_config.yaml" \
-        --transplant MCTrack -f
+        -t "${TRUTH_IN}" -i "${WORK}/${MCEB}" -o "${WORK}/${MCEB}" \
+        -c "${REPO_DIR}/${TRUTH_CONFIG}" \
+        --transplant MCTrack -f "${TRUTH_RANGE[@]}"
     # the latest cbmsim cycle (read by digitization) must still be time-windowed
     python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 40
     put "${WORK}/${MCEB}" "${OUT_DIR}"

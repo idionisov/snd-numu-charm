@@ -506,6 +506,9 @@ class MinPE:
         trigger_waveform: str = "analytic",
         k_factors_csv: Optional[str] = None,
         qdc_saturation: bool = True,
+        include_onsager: bool = True,
+        include_fresnel: bool = True,
+        include_mirror: bool = True,
     ) -> None:
         """
         Initialize with optional SndlhcGeo interface or ROOT MuFilter detector.
@@ -565,6 +568,12 @@ class MinPE:
         `trigger_waveform`: eval_sipm_triggers waveform: "analytic" (default; the light_arrivals components convolved
             analytically with the one-p.e. pulse, photocurrent / threshold_crossings, the same light model as f_peak)
             or "grid" (the earlier separate waveform on a time grid; needed for sample_photons).
+        `include_onsager`: with include_birks and quenching_model "birks_onsager", False drops the Onsager term (f_onsager = 1)
+            and keeps the Birks term: isolates the Onsager contribution (ablation studies).
+        `include_fresnel`: False sets the Fresnel transmission at the SiPM interface to 1 and drops the far-end Fresnel
+            reflection (R_FAR_AIR) of two-ended bars (ablation studies).
+        `include_mirror`: False drops the end mirror (aluminised Mylar) of single-ended bars, DS verticals and Veto
+            plane 2 (R_END_DS / MIRROR_REFLECTIVITY) from the light paths (ablation studies).
         `qdc_saturation`: TOFPET2 QDC integrator ceiling (default True; q_sat = TOFPET_QDC_SAT_QDC, measured in TI18):
             applied forward in get_sipm_qdc (apply_tofpet_qdc_response, no floor) and inverted in qdc_to_npe
             (invert_tofpet_qdc_saturation), so the k-factors derived from data QDC contain the optics only.
@@ -584,6 +593,9 @@ class MinPE:
         self.quenching_model = quenching_model
         self.include_dispersion = bool(include_dispersion)
         self.qdc_saturation = bool(qdc_saturation)
+        self.include_onsager = bool(include_onsager)
+        self.include_fresnel = bool(include_fresnel)
+        self.include_mirror = bool(include_mirror)
         self.global_reduction_factor = float(global_reduction_factor)
         if peak_method not in ("exact", "formula"):
             raise ValueError(f"peak_method must be 'exact' or 'formula', got {peak_method!r}")
@@ -1294,7 +1306,7 @@ class MinPE:
         d = max(0.0, float(d))
         if self.attenuation_model == "legacy":
             out = [(math.exp(-ATTENUATION_COEFF * d), d)]
-            if self.n_sides(det_id) == 1:
+            if self.n_sides(det_id) == 1 and getattr(self, "include_mirror", True):
                 d_r = 2.0 * self.get_bar_length(det_id) - d
                 out.append((MIRROR_REFLECTIVITY * math.exp(-ATTENUATION_COEFF * d_r), d_r))
             return out
@@ -1317,9 +1329,12 @@ class MinPE:
         length = self.get_bar_length(det_id)
         d_r = 2.0 * length - d
         if self.n_sides(det_id) == 1:
-            subsystem, _, _ = self.decode_detector_id(det_id)
-            r_end = R_END_DS if subsystem == 3 else MIRROR_REFLECTIVITY
-            out.append((r_end * _direct_s(d_r), d_r))
+            if getattr(self, "include_mirror", True):
+                subsystem, _, _ = self.decode_detector_id(det_id)
+                r_end = R_END_DS if subsystem == 3 else MIRROR_REFLECTIVITY
+                out.append((r_end * _direct_s(d_r), d_r))
+        elif not getattr(self, "include_fresnel", True):
+            pass                                   # no far-end Fresnel reflection
         elif not self._far_end_has_gel(det_id, sipm_num):
             # Decoupled far-end Fresnel reflection (R_FAR_AIR = 9.1 %) for air-cone light on air-coupled far ends
             w_air = (1.0 - f) * F_CONE_AIR
@@ -1353,6 +1368,8 @@ class MinPE:
 
     def get_ffresnel(self, point: Any, sipm_num: Union[int, str]) -> float:
         """Fresnel transmission: F_FRESNEL_AIR for air gaps, (1 - f) * F_FRESNEL_AIR + f * F_FRESNEL_GEL for gel ends."""
+        if not getattr(self, "include_fresnel", True):
+            return 1.0
         det_id, _, _, _, _, _ = self._extract_point_info(point)
         if not self.has_gel(det_id, sipm_num):
             return F_FRESNEL_AIR
@@ -1442,7 +1459,7 @@ class MinPE:
           NIM A 1079 (2025) 170612, normalized to MIP (dE/dx = 2.0 MeV/cm).
         - quenching_model="legacy": returns 1.0.
         """
-        if not getattr(self, "include_birks", True):
+        if not getattr(self, "include_birks", True) or not getattr(self, "include_onsager", True):
             return 1.0
         if getattr(self, "quenching_model", "birks_onsager") == "legacy":
             return 1.0

@@ -1,0 +1,32 @@
+# ==============================================================================
+# MinPE leave-one-out ablation: one job per (variant, slice). Submit with ./submit_ablation.sh,
+# which writes args.txt (one "variant chunk n_chunks" line per job).
+# ==============================================================================
+
+base_dir                = /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/minpe_ablation
+
+executable              = $(base_dir)/run_ablation.sh
+arguments               = $(variant) $(chunk) $(nchunks)
+initialdir              = $(base_dir)
+
+output                  = $(base_dir)/out/$(variant)_$(chunk)_$(ClusterId).out
+error                   = $(base_dir)/err/$(variant)_$(chunk)_$(ClusterId).err
+log                     = $(base_dir)/log/ablation_$(ClusterId).log
+
+getenv                  = False
+notification            = Never
+requirements            = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour             = "longlunch"
++AccountingGroup        = "group_u_SNDLHC.users"
+MY.JobRequiresAFS       = True
+
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+
+request_cpus            = 1
+request_memory          = 2000MB
+request_disk            = 1GB
+max_retries             = 2
+
+queue variant, chunk, nchunks from args.txt

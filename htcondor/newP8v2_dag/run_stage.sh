@@ -4,6 +4,8 @@
 #
 #   sim   : GENIE gst -> Geant4 with the Pythia8 decayer of the sw-numucharm build
 #           -> sndLHC.Genie-TGeant4.root, geofile_full, ship.params
+#           With SIM_SOURCE_PATTERN set, the existing simulation in that directory is linked
+#           instead (sim, geofile, gst, ghep): used to rebuild the official nu14 sample.
 #   mceb  : MCEventBuilder --saveFirst25nsOnly -> sndLHC.Genie-TGeant4_MCEB.root
 #   truth : mctruth from the raw (pre-MCEB) simulation, matched by MCEventHeader event ID,
 #           written into the MCEB file. Only MCTrack is transplanted (full ancestry, same track
@@ -17,7 +19,9 @@
 #   FORCE=1          rerun even if the stage output exists (default: skip finished stages)
 #   NEVENTS=1000     max. events to simulate per partition
 #   GENIE_PATTERN, OUT_PATTERN, MINPE_PATTERN, DISP_PATTERN   printf patterns with one %s
+#   SIM_SOURCE_PATTERN  directory pattern of an existing simulation to link instead of simulating
 #   SKIP_DISPLAYS=1  passed on to the tracking worker
+#   MC_YEAR=2022     detector configuration for the MinPE step (2024: Veto plane 2 present)
 # ==============================================================================
 set -eo pipefail
 
@@ -105,6 +109,19 @@ put() {  # put <local file> <eos dir>: xrdcp with checksum, then size check
 case "${STAGE}" in
 sim)
     done_already "${OUT_DIR}/${SIM}"
+    if [ -n "${SIM_SOURCE_PATTERN:-}" ]; then
+        SRC_DIR=$(printf "${SIM_SOURCE_PATTERN}" "${PARTITION}")
+        [ -s "${SRC_DIR}/${SIM}" ] && [ -s "${SRC_DIR}/${GEO}" ] || { echo "ERROR: no simulation in ${SRC_DIR}" >&2; exit 2; }
+        mkdir -p "${OUT_DIR}"
+        for f in "${GEO}" "${PARAMS}" "${SRC_DIR}"/*gst.root "${SRC_DIR}"/*ghep.root "${SIM}"; do
+            f="$(basename "${f}")"
+            [ -s "${SRC_DIR}/${f}" ] || continue
+            ln -sfn "${SRC_DIR}/${f}" "${OUT_DIR}/${f}"   # sim last: marks the stage as done
+            echo " ~ linked ${OUT_DIR}/${f} -> ${SRC_DIR}/${f}"
+        done
+        echo " ~ [SUCCESS] stage 'sim' (linked existing simulation), partition ${PARTITION} at $(date)"
+        exit 0
+    fi
     GST=$(ls "${GENIE_DIR}"/*gst.root 2>/dev/null | head -n 1 || true)
     GHEP=$(ls "${GENIE_DIR}"/*ghep.root 2>/dev/null | head -n 1 || true)
     [ -n "${GST}" ] || { echo "ERROR: no gst file in ${GENIE_DIR}" >&2; exit 2; }
@@ -128,7 +145,7 @@ mceb)
     python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_MCEventBuilder.py" \
         -f "${WORK}/${SIM}" -g "${WORK}/${GEO}" -o "${WORK}/${MCEB}" --saveFirst25nsOnly || true
     [ -s "${WORK}/${MCEB}" ] || { echo "ERROR: MCEventBuilder failed" >&2; exit 4; }
-    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 50
+    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 40
     put "${WORK}/${MCEB}" "${OUT_DIR}"
     ;;
 
@@ -149,7 +166,7 @@ EOF
         -c "${REPO_DIR}/config/mctruth_neutrinos_config.yaml" \
         --transplant MCTrack -f
     # the latest cbmsim cycle (read by digitization) must still be time-windowed
-    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 50
+    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 40
     put "${WORK}/${MCEB}" "${OUT_DIR}"
     ;;
 
@@ -159,12 +176,18 @@ digi)
     python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_digiSND.py" \
         -f "${WORK}/${MCEB}" -g "${WORK}/${GEO}" || true
     [ -s "${WORK}/${DIG}" ] || { echo "ERROR: digitization failed" >&2; exit 5; }
-    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${DIG}" digis --max-span 50
+    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${DIG}" digis --max-span 40
     put "${WORK}/${DIG}" "${OUT_DIR}"
     ;;
 
 minpe)
     done_already "${MINPE_DIR}/${MINPE}"
+    LINKS=()   # link only what exists (the official sample has no ship.params)
+    for f in "${MCEB}" "${SIM}" "${PARAMS}" "${GEO}" \
+             "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.ghep.root" \
+             "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.gst.root"; do
+        [ -e "${OUT_DIR}/${f}" ] && LINKS+=("${f}")
+    done
     cd "${REPO_DIR}"
     python3 -X faulthandler "${REPO_DIR}/scripts/qdc_calib/redigitize_newp8_minpe.py" \
         --partitions "${PARTITION}" \
@@ -173,9 +196,8 @@ minpe)
         --src-file "${DIG}" \
         --dst-file "${MINPE}" \
         --scratch-dir "${WORK}" \
-        --symlink-files "${MCEB}" "${SIM}" "${PARAMS}" "${GEO}" \
-            "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.ghep.root" \
-            "sndlhc_+volTarget_SND_LHC_SNDG18_02a_01_000.0.gst.root"
+        --year "${MC_YEAR:-2022}" \
+        --symlink-files "${LINKS[@]}"
     [ -s "${MINPE_DIR}/${MINPE}" ] || { echo "ERROR: MinPE output missing" >&2; exit 6; }
     ;;
 

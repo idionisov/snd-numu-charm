@@ -1,6 +1,6 @@
 # ==============================================================================
-# newP8v2: one stage of one partition. Used by every node of newP8v2.dag; the DAG sets
-# stage, partition, flavour, memory and the environment through VARS.
+# One stage of one partition. Used by every node of <sample>.dag; the DAG sets
+# sample, stage, partition, flavour, memory and the environment through VARS.
 # Do not condor_submit this file directly: use ./submit_newP8v2_dag.sh
 # ==============================================================================
 
@@ -11,9 +11,9 @@ arguments               = $(stage) $(partition)
 environment             = "$(env_vars)"
 initialdir              = $(base_dir)
 
-output                  = $(base_dir)/out/$(stage)_part$(partition)_$(ClusterId).out
-error                   = $(base_dir)/err/$(stage)_part$(partition)_$(ClusterId).err
-log                     = $(base_dir)/log/newP8v2.log
+output                  = $(base_dir)/out/$(sample)_$(stage)_part$(partition)_$(ClusterId).out
+error                   = $(base_dir)/err/$(sample)_$(stage)_part$(partition)_$(ClusterId).err
+log                     = $(base_dir)/log/$(sample).log
 
 getenv                  = False
 notification            = Never

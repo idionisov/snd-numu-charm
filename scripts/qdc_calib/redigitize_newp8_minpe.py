@@ -9,6 +9,12 @@
 Usage:
   python3 scripts/qdc_calib/redigitize_newp8_minpe.py --partitions 1
   python3 scripts/qdc_calib/redigitize_newp8_minpe.py --partitions 1-1000
+  python3 scripts/qdc_calib/redigitize_newp8_minpe.py --partitions 1 --year 2024 --src-root ... --dst-root ...
+
+--year 2024 (2024_up productions) keeps the third Veto plane (det_id 12000-12006), which MinPE drops for
+year < 2024. The detector response stays the TI18 2022 one for every year: per-channel front end conf_221026_
+and the run 4958-5408 k-factors. Veto plane 2 has no 2022 calibration; its channels get the median k of the
+other Veto channels (instead of k = 1) and the nominal front end.
 """
 from __future__ import annotations
 
@@ -310,14 +316,28 @@ def main():
     )
     parser.add_argument("--scratch-dir", type=Path, default=None, help="Local scratch directory for ROOT I/O")
     parser.add_argument("--max-events", type=int, default=None)
+    parser.add_argument("--year", type=int, default=2022,
+                        help="detector configuration of the MC production (2024: with Veto plane 2)")
     args = parser.parse_args()
 
     calc = mpe.MinPE(
-        year=2022,
+        year=args.year,
         is_testbeam=False,
         include_dispersion=True,
         k_factors_csv=str(REPO_ROOT / "config/sipm_photoelectron_reduction_factors_v2.csv"),
+        frontend="conf_221026_",          # TI18 2022 front end for every year (MinPE default: none for year != 2022)
     )
+    if args.year >= 2024:
+        veto_k = [k for (did, _), k in calc._k_factors.items() if did // 10000 == 1 and (did // 1000) % 10 < 2]
+        k_med = float(np.median(veto_k))
+        n_veto2 = 0
+        for bar in range(7):
+            for ch in range(8):                  # single-ended: 8 SiPMs at the top
+                if (12000 + bar, ch) not in calc._k_factors:
+                    calc._k_factors[(12000 + bar, ch)] = k_med
+                    n_veto2 += 1
+        print(f"[*] year {args.year}: Veto plane 2 k = {k_med:.4f} (median of {len(veto_k)} Veto plane 0-1 "
+              f"channels) for {n_veto2} channels", flush=True)
     parts = parse_partitions(args.partitions)
     t0 = time.time()
     total_ok = 0

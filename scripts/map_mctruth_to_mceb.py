@@ -307,9 +307,11 @@ def map_and_transplant_single_file(
         has_scifi = bool(t_cbm_truth.GetBranch("ScifiPoint"))
         has_mufilter = bool(t_cbm_truth.GetBranch("MuFilterPoint"))
 
+        sf_cls = "ScifiPoint" if ROOT.TClass.GetClass("ScifiPoint") else "FairMCPoint"
+        mf_cls = "MuFilterPoint" if ROOT.TClass.GetClass("MuFilterPoint") else "FairMCPoint"
         mc_tracks = ROOT.TClonesArray("ShipMCTrack") if has_mctrack else None
-        scifi_pts = ROOT.TClonesArray("FairMCPoint") if has_scifi else None
-        mufilter_pts = ROOT.TClonesArray("FairMCPoint") if has_mufilter else None
+        scifi_pts = ROOT.TClonesArray(sf_cls) if has_scifi else None
+        mufilter_pts = ROOT.TClonesArray(mf_cls) if has_mufilter else None
 
         if has_mctrack:
             t_cbm_truth.SetBranchStatus("MCTrack*", 1)

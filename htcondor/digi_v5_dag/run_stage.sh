@@ -1,0 +1,256 @@
+#!/bin/bash
+# ==============================================================================
+# digi_v5_dag: one stage of the per-partition chain (run by DAGMan)
+#
+#   SIM -> MCEB -> DIGI (-cpp, v5 ti18) -> TRUTH (MCTrack + mctruth)
+#
+# Stops cleanly after digitization + truth attachment inside:
+#   <OUT_DIR>/sndLHC.Genie-TGeant4_MCEB_digCPP.root
+# so dimuon tracking can be re-tuned on the new v5 digitization without running
+# MinPE or tracking here.
+#
+#   sim   : GENIE gst -> Geant4 (-y 2022) with fixed Pythia8 decayer -> sim, geo, params
+#           (With SIM_SOURCE_PATTERN set, links existing simulation instead.)
+#   mceb  : MCEventBuilder --saveFirst25nsOnly (common 25 ns window) -> *_MCEB.root
+#   digi  : SNDSW_MUFI_DIGI_PROFILE=ti18 run_digiSND.py -cpp -> *_MCEB_digCPP.root
+#   truth : map_mctruth_to_mceb.py --transplant MCTrack on *_MCEB_digCPP.root in place
+#           (writes full MCTrack into cbmsim;2 and adds flat mctruth TTree alongside v5 digis)
+#
+# Usage: run_stage.sh <sim|mceb|digi|truth> <partition>
+# Environment (all optional):
+#   FORCE=1              rerun even if the stage output exists
+#   NEVENTS=1000         max events to simulate per partition
+#   MC_YEAR=2022         geometry year passed to run_simSND.py (-y)
+#   DIGI_PROFILE=ti18    v5 preset profile (exported as SNDSW_MUFI_DIGI_PROFILE)
+#   GENIE_PATTERN        printf pattern with one %s for GENIE gst/ghep input dir
+#   OUT_PATTERN          printf pattern with one %s for partition output dir
+#   SIM_SOURCE_PATTERN   optional existing sim dir to link instead of running G4
+#   TRUTH_CONFIG         relative path in REPO_DIR for map_mctruth_to_mceb.py
+# ==============================================================================
+set -eo pipefail
+
+STAGE="$1"
+PARTITION="$2"
+if [ -z "${STAGE}" ] || [ -z "${PARTITION}" ]; then
+    echo "Usage: $0 <sim|mceb|digi|truth> <partition>" >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="${REPO_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+
+GENIE_PATTERN="${GENIE_PATTERN:-/eos/experiment/sndlhc/MonteCarlo/Neutrinos/Genie/2mmRangeCut/sndlhc_15000fb-1_2022_down/nu14/volume_volTarget/%s}"
+OUT_PATTERN="${OUT_PATTERN:-/eos/user/i/idioniso/snd-numu-charm/data/digi_v5_2022_nu14/%s}"
+
+GENIE_DIR=$(printf "${GENIE_PATTERN}" "${PARTITION}")
+OUT_DIR=$(printf "${OUT_PATTERN}" "${PARTITION}")
+
+FILE_STEM="${FILE_STEM:-Genie-TGeant4}"
+SIM="sndLHC.${FILE_STEM}.root"
+GEO="geofile_full.${FILE_STEM}.root"
+PARAMS="ship.params.${FILE_STEM}.root"
+MCEB="sndLHC.${FILE_STEM}_MCEB.root"
+DIG="sndLHC.${FILE_STEM}_MCEB_digCPP.root"
+TRUTH_CONFIG="${TRUTH_CONFIG:-config/mctruth_neutrinos_config.yaml}"
+MC_YEAR="${MC_YEAR:-2022}"
+export SNDSW_MUFI_DIGI_PROFILE="${DIGI_PROFILE:-${SNDSW_MUFI_DIGI_PROFILE:-ti18}}"
+
+# ------------------------------------------------------------------ environment
+source "${SCRIPT_DIR}/sndswEnv.sh"
+export PYTHONPATH="${REPO_DIR}:${PYTHONPATH}"
+XRDCP="$(command -v xrdcp || true)"
+[ -z "${XRDCP}" ] && XRDCP="${CVMFS_SW}/XRootD/v5.7.3-local1/bin/xrdcp"
+XRDFS="$(command -v xrdfs || true)"
+[ -z "${XRDFS}" ] && XRDFS="${CVMFS_SW}/XRootD/v5.7.3-local1/bin/xrdfs"
+
+echo " ~ digi_v5 stage '${STAGE}', partition ${PARTITION} on $(hostname) at $(date)"
+echo "   sndsw build  : ${SNDSW_ROOT}"
+echo "   digi profile : ${SNDSW_MUFI_DIGI_PROFILE} (-cpp)"
+echo "   genie dir    : ${GENIE_DIR}"
+echo "   output dir   : ${OUT_DIR}"
+
+if [ -n "${_CONDOR_SCRATCH_DIR:-}" ] && [ -d "${_CONDOR_SCRATCH_DIR}" ]; then
+    WORK="${_CONDOR_SCRATCH_DIR}/digi_v5_${STAGE}_${PARTITION}"
+else
+    WORK="$(mktemp -d /tmp/digi_v5_${STAGE}_${PARTITION}_XXXXXX)"
+fi
+mkdir -p "${WORK}"
+trap 'ec=$?; if [ $ec -ne 0 ]; then echo " ~ [FAILURE] exit ${ec}; scratch kept at ${WORK}" >&2; else rm -rf "${WORK}"; fi' EXIT
+cd "${WORK}"
+
+# ------------------------------------------------------------------ helpers
+eos_url() {  # /eos/user/... -> root://eosuser.cern.ch//eos/user/...
+    case "$1" in
+        /eos/user/*) echo "root://eosuser.cern.ch/$1" ;;
+        /eos/experiment/*) echo "root://eospublic.cern.ch/$1" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+eos_size() {  # file size queried from EOS server (or local stat outside /eos)
+    local url host path
+    case "$1" in /eos/*) ;; *) stat -c%s "$1" 2>/dev/null; return ;; esac
+    url="$(eos_url "$1")"; host="${url%%//eos/*}"; path="/eos/${url#*//eos/}"
+    "${XRDFS}" "${host}" stat "${path}" 2>/dev/null | awk '/Size:/ {print $2}'
+}
+
+done_already() {
+    if [ "${FORCE:-0}" != "1" ] && { [ "$(eos_size "$1")" -gt 0 ] 2>/dev/null || [ -s "$1" ]; }; then
+        echo " ~ [SKIP] $1 exists (FORCE=1 to rerun)"
+        exit 0
+    fi
+}
+
+fetch() {  # copy input to scratch; use xrdcp on /eos/* to bypass stale FUSE cache
+    local src="$1"
+    local dst="${WORK}/$(basename "$1")"
+    if [ -L "${src}" ]; then
+        src="$(readlink -f "${src}" 2>/dev/null || echo "${src}")"
+    fi
+    case "${src}" in
+        /eos/*)
+            [ "$(eos_size "${src}")" -gt 0 ] 2>/dev/null || [ -s "${src}" ] || { echo "ERROR: missing input $1" >&2; exit 2; }
+            "${XRDCP}" -f -s "$(eos_url "${src}")" "${dst}" || {
+                [ -s "${src}" ] && cp -f "${src}" "${dst}" || { echo "ERROR: failed fetching $1" >&2; exit 2; }
+            }
+            ;;
+        *)
+            [ -s "${src}" ] || { echo "ERROR: missing input $1" >&2; exit 2; }
+            cp -f "${src}" "${dst}"
+            ;;
+    esac
+}
+
+put() {  # upload local file to EOS (with adler32 + size check) or local test directory
+    local src="$1"
+    local out_dir="$2"
+    local dst="${out_dir}/$(basename "$1")"
+    case "${dst}" in
+        /eos/*)
+            "${XRDCP}" -f -s --path --cksum adler32 "${src}" "$(eos_url "${dst}")"
+            local a b
+            a=$(stat -c%s "${src}"); b=$(eos_size "${dst}")
+            if [ "${a}" != "${b}" ]; then
+                echo "ERROR: size mismatch after copy ${src} (${a}) -> ${dst} (${b:-not found})" >&2
+                exit 9
+            fi
+            echo " ~ stored ${dst} (${a} B)"
+            ;;
+        *)
+            mkdir -p "${out_dir}"
+            cp -f "${src}" "${dst}"
+            echo " ~ stored ${dst} ($(stat -c%s "${dst}") B)"
+            ;;
+    esac
+}
+
+check_cbmsim() {
+    python3 - "$1" <<'EOF'
+import sys, ROOT
+ROOT.gErrorIgnoreLevel = ROOT.kError
+f = ROOT.TFile.Open(sys.argv[1])
+t = f.Get("cbmsim") if f and not f.IsZombie() else None
+if not t or t.GetEntries() <= 0:
+    sys.exit(1)
+print(f" ~ verified {sys.argv[1]}: cbmsim entries={t.GetEntries()}")
+EOF
+}
+
+check_truth_ready() {
+    python3 - "$1" <<'EOF'
+import sys, ROOT
+ROOT.gErrorIgnoreLevel = ROOT.kError
+f = ROOT.TFile.Open(sys.argv[1])
+if not f or f.IsZombie():
+    sys.exit(1)
+ok = bool(f.GetKey("mctruth") and f.GetKey("cbmsim", 2))
+sys.exit(0 if ok else 1)
+EOF
+}
+
+# ------------------------------------------------------------------ stages
+case "${STAGE}" in
+sim)
+    done_already "${OUT_DIR}/${SIM}"
+    if [ -n "${SIM_SOURCE_PATTERN:-}" ]; then
+        SRC_DIR=$(printf "${SIM_SOURCE_PATTERN}" "${PARTITION}")
+        [ -s "${SRC_DIR}/${SIM}" ] && [ -s "${SRC_DIR}/${GEO}" ] || { echo "ERROR: no simulation in ${SRC_DIR}" >&2; exit 2; }
+        mkdir -p "${OUT_DIR}"
+        for f in "${GEO}" "${PARAMS}" "${SRC_DIR}"/*gst.root "${SRC_DIR}"/*ghep.root "${SIM}"; do
+            f="$(basename "${f}")"
+            [ -s "${SRC_DIR}/${f}" ] || continue
+            ln -sfn "${SRC_DIR}/${f}" "${OUT_DIR}/${f}"
+            echo " ~ linked ${OUT_DIR}/${f} -> ${SRC_DIR}/${f}"
+        done
+        echo " ~ [SUCCESS] stage 'sim' (linked existing simulation), partition ${PARTITION} at $(date)"
+        exit 0
+    fi
+
+    GST=$(ls "${GENIE_DIR}"/*gst.root 2>/dev/null | head -n 1 || true)
+    GHEP=$(ls "${GENIE_DIR}"/*ghep.root 2>/dev/null | head -n 1 || true)
+    [ -n "${GST}" ] || { echo "ERROR: no gst file in ${GENIE_DIR}" >&2; exit 2; }
+    fetch "${GST}"
+    echo " ~ decayer: ${CONFIG_DIR}/DecayConfigPy8.C"
+    python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_simSND.py" \
+        --Genie 4 -f "${WORK}/$(basename "${GST}")" -y "${MC_YEAR}" -n "${NEVENTS:-1000}" -o "${WORK}" || true
+    for f in "${SIM}" "${GEO}" "${PARAMS}"; do
+        [ -s "${WORK}/${f}" ] || { echo "ERROR: simulation output ${f} missing" >&2; exit 3; }
+    done
+    check_cbmsim "${WORK}/${SIM}" || { echo "ERROR: ${SIM} has empty/corrupt cbmsim" >&2; exit 3; }
+    put "${WORK}/$(basename "${GST}")" "${OUT_DIR}"
+    [ -n "${GHEP}" ] && { fetch "${GHEP}"; put "${WORK}/$(basename "${GHEP}")" "${OUT_DIR}"; }
+    put "${WORK}/${GEO}" "${OUT_DIR}"
+    put "${WORK}/${PARAMS}" "${OUT_DIR}"
+    put "${WORK}/${SIM}" "${OUT_DIR}"   # last: marks stage 'sim' done
+    ;;
+
+mceb)
+    done_already "${OUT_DIR}/${MCEB}"
+    fetch "${OUT_DIR}/${GEO}"
+    fetch "${OUT_DIR}/${SIM}"
+    python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_MCEventBuilder.py" \
+        -f "${WORK}/${SIM}" -g "${WORK}/${GEO}" -o "${WORK}/${MCEB}" --saveFirst25nsOnly || true
+    [ -s "${WORK}/${MCEB}" ] || { echo "ERROR: MCEventBuilder failed" >&2; exit 4; }
+    check_cbmsim "${WORK}/${MCEB}" || { echo "ERROR: ${MCEB} has empty/corrupt cbmsim" >&2; exit 4; }
+    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 40
+    put "${WORK}/${MCEB}" "${OUT_DIR}"
+    ;;
+
+digi)
+    done_already "${OUT_DIR}/${DIG}"
+    fetch "${OUT_DIR}/${MCEB}"
+    fetch "${OUT_DIR}/${GEO}"
+    python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_digiSND.py" \
+        -f "${WORK}/${MCEB}" -g "${WORK}/${GEO}" -cpp || true
+    [ -s "${WORK}/${DIG}" ] || { echo "ERROR: cpp digitization output ${DIG} missing" >&2; exit 5; }
+    check_cbmsim "${WORK}/${DIG}" || { echo "ERROR: ${DIG} has empty/corrupt cbmsim" >&2; exit 5; }
+    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${DIG}" digis --max-span 40
+    put "${WORK}/${DIG}" "${OUT_DIR}"
+    ;;
+
+truth)
+    if [ "${FORCE:-0}" != "1" ] && { [ "$(eos_size "${OUT_DIR}/${DIG}")" -gt 0 ] 2>/dev/null || [ -s "${OUT_DIR}/${DIG}" ]; }; then
+        DIG_CHECK_URL="$(eos_url "${OUT_DIR}/${DIG}")"
+        if check_truth_ready "${DIG_CHECK_URL}" 2>/dev/null; then
+            echo " ~ [SKIP] ${OUT_DIR}/${DIG} already has mctruth and cbmsim;2 (FORCE=1 to rerun)"
+            exit 0
+        fi
+    fi
+    fetch "${OUT_DIR}/${DIG}"
+    fetch "${OUT_DIR}/${SIM}"
+    python3 -X faulthandler "${REPO_DIR}/scripts/map_mctruth_to_mceb.py" \
+        -t "${WORK}/${SIM}" -i "${WORK}/${DIG}" -o "${WORK}/${DIG}" \
+        -c "${REPO_DIR}/${TRUTH_CONFIG}" \
+        --transplant MCTrack -f
+    check_truth_ready "${WORK}/${DIG}" || { echo "ERROR: mctruth/cbmsim;2 missing in ${DIG}" >&2; exit 6; }
+    python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${DIG}" digis --max-span 40
+    put "${WORK}/${DIG}" "${OUT_DIR}"
+    ;;
+
+*)
+    echo "ERROR: unknown stage '${STAGE}' (expected sim|mceb|digi|truth)" >&2
+    exit 1
+    ;;
+esac
+
+echo " ~ [SUCCESS] stage '${STAGE}', partition ${PARTITION} at $(date)"

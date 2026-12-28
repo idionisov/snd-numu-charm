@@ -36,7 +36,13 @@ if [ -z "${STAGE}" ] || [ -z "${PARTITION}" ]; then
     exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOCAL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "${LOCAL_DIR}/sndswEnv.sh" ]; then
+    SCRIPT_DIR="${LOCAL_DIR}"
+else
+    # HTCondor stages the executable into /pool/condor/dir_*; resolve the AFS DAG dir.
+    SCRIPT_DIR="${DAG_DIR:-/afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/digi_v5_dag}"
+fi
 REPO_DIR="${REPO_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 
 GENIE_PATTERN="${GENIE_PATTERN:-/eos/experiment/sndlhc/MonteCarlo/Neutrinos/Genie/2mmRangeCut/sndlhc_15000fb-1_2022_down/nu14/volume_volTarget/%s}"

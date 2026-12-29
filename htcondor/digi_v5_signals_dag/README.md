@@ -15,10 +15,12 @@ Generates pure signal events in `/eos/user/i/idioniso/snd-numu-charm/data/digi_v
    - Clean final outputs sit in `<OUT_BASE>/<part>/` (`sndLHC.Genie-TGeant4_MCEB_digCPP.root`, `geofile_full.Genie-TGeant4.root`, `ship.params.Genie-TGeant4.root`), while intermediate `_work/<part>/` files are removed after successful upload (`CLEAN_WORK=1`).
 
 ## Scaling on `lxplus`
+Pull the standalone `digi-v5-signals` branch into a clean AFS clone or worktree (so HTCondor workers can read `REPO_DIR` without touching your working `mufi-digi-test` tree):
 ```bash
-cd /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/digi_v5_signals_dag
+git clone -b digi-v5-signals git@github.com:idionisov/snd-numu-charm.git /afs/cern.ch/work/i/idioniso/snd-numu-charm-signals
+cd /afs/cern.ch/work/i/idioniso/snd-numu-charm-signals/htcondor/digi_v5_signals_dag
 ./submit_digi_v5_signals_dag.sh --dry-run
 ./submit_digi_v5_signals_dag.sh
 ./status_digi_v5_signals.sh
 ```
-Default `args_signals_250.txt` schedules 250 partitions x 100 events (`~12k-15k` filtered DS-dimuon charm signals; ~1.6h CPU/partition in `SIM` under `+JobFlavour = "workday"`). Pass `--args custom.txt` (e.g. starting at partition `7+` to avoid overwriting starter partitions `1..6`) when launching additional waves.
+Default `args_signals_250.txt` schedules partitions `7`–`256` (250 partitions x 100 events -> `~16k` pure DS-dimuon charm signals at the measured ~64.4% acceptance; ~1.6h CPU/partition in `SIM` under `+JobFlavour = "workday"`), preserving starter partitions `1`–`6`. Pass `--args custom.txt` when launching additional waves.

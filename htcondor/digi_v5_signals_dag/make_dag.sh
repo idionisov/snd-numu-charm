@@ -4,6 +4,7 @@ set -euo pipefail
 # Build DAGMan workflow: SIM -> MCEB -> DIGI -> TRUTH (+ DS dimuon filter)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR_SUBMIT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${SCRIPT_DIR}"
 
 ARGS_FILE="${1:-args_signals_250.txt}"
@@ -44,19 +45,19 @@ while IFS= read -r line || [ -n "${line}" ]; do
 
     cat >> "${DAG_FILE}" <<EOF
 JOB ${n_sim} stage.sub
-VARS ${n_sim} stage="sim" part="${part}" year="${YEAR}" nevents="${NEVENTS}" gst_source="${GST_SOURCE}" gst_offset="${gst_offset}" clean_work="${CLEAN_WORK}" out_base="${OUT_BASE}" req_mem="4000" flavour="workday"
+VARS ${n_sim} stage="sim" part="${part}" year="${YEAR}" nevents="${NEVENTS}" gst_source="${GST_SOURCE}" gst_offset="${gst_offset}" clean_work="${CLEAN_WORK}" out_base="${OUT_BASE}" req_mem="4000" flavour="workday" repo_dir="${REPO_DIR_SUBMIT}" dag_dir="${SCRIPT_DIR}"
 RETRY ${n_sim} 2
 
 JOB ${n_mceb} stage.sub
-VARS ${n_mceb} stage="mceb" part="${part}" year="${YEAR}" nevents="${NEVENTS}" gst_source="none" gst_offset="-1" clean_work="${CLEAN_WORK}" out_base="${OUT_BASE}" req_mem="2500" flavour="microcentury"
+VARS ${n_mceb} stage="mceb" part="${part}" year="${YEAR}" nevents="${NEVENTS}" gst_source="none" gst_offset="-1" clean_work="${CLEAN_WORK}" out_base="${OUT_BASE}" req_mem="2500" flavour="microcentury" repo_dir="${REPO_DIR_SUBMIT}" dag_dir="${SCRIPT_DIR}"
 RETRY ${n_mceb} 2
 
 JOB ${n_digi} stage.sub
-VARS ${n_digi} stage="digi" part="${part}" year="${YEAR}" nevents="${NEVENTS}" gst_source="none" gst_offset="-1" clean_work="${CLEAN_WORK}" out_base="${OUT_BASE}" req_mem="3000" flavour="microcentury"
+VARS ${n_digi} stage="digi" part="${part}" year="${YEAR}" nevents="${NEVENTS}" gst_source="none" gst_offset="-1" clean_work="${CLEAN_WORK}" out_base="${OUT_BASE}" req_mem="3000" flavour="microcentury" repo_dir="${REPO_DIR_SUBMIT}" dag_dir="${SCRIPT_DIR}"
 RETRY ${n_digi} 2
 
 JOB ${n_truth} stage.sub
-VARS ${n_truth} stage="truth" part="${part}" year="${YEAR}" nevents="${NEVENTS}" gst_source="none" gst_offset="-1" clean_work="${CLEAN_WORK}" out_base="${OUT_BASE}" req_mem="2500" flavour="microcentury"
+VARS ${n_truth} stage="truth" part="${part}" year="${YEAR}" nevents="${NEVENTS}" gst_source="none" gst_offset="-1" clean_work="${CLEAN_WORK}" out_base="${OUT_BASE}" req_mem="2500" flavour="microcentury" repo_dir="${REPO_DIR_SUBMIT}" dag_dir="${SCRIPT_DIR}"
 RETRY ${n_truth} 2
 
 PARENT ${n_sim} CHILD ${n_mceb}

@@ -30,9 +30,12 @@ if [ -f "${LOCAL_DIR}/sndswEnv.sh" ]; then
 else
     SCRIPT_DIR="${DAG_DIR:-/afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/digi_v5_signals_dag}"
 fi
-REPO_DIR="${REPO_DIR:-/afs/cern.ch/work/i/idioniso/snd-numu-charm}"
-if [ ! -d "${REPO_DIR}/scripts" ]; then
-    REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -z "${REPO_DIR:-}" ]; then
+    if [ -d "${SCRIPT_DIR}/../../scripts" ]; then
+        REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+    else
+        REPO_DIR="/afs/cern.ch/work/i/idioniso/snd-numu-charm"
+    fi
 fi
 
 source "${SCRIPT_DIR}/sndswEnv.sh"

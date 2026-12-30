@@ -123,7 +123,7 @@ cuts:
     min_hits: 0
     max_hits: 0
     require_valid: false
-    time_threshold: 0.3
+    time_threshold: 0.9  # ns after the earliest SciFi hit; later veto hits are ignored as backsplash
     use_timing: true
 
   - id: "step5_veto_hits_any"

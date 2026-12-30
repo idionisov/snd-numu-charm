@@ -39,6 +39,11 @@ if [ -z "${REPO_DIR:-}" ]; then
 fi
 
 source "${SCRIPT_DIR}/sndswEnv.sh"
+export PYTHONPATH="${REPO_DIR}:${PYTHONPATH:-}"
+XRDCP="$(command -v xrdcp || true)"
+[ -z "${XRDCP}" ] && XRDCP="${CVMFS_SW}/XRootD/v5.7.3-local1/bin/xrdcp"
+XRDFS="$(command -v xrdfs || true)"
+[ -z "${XRDFS}" ] && XRDFS="${CVMFS_SW}/XRootD/v5.7.3-local1/bin/xrdfs"
 
 ASSETS_DIR="${ASSETS_DIR:-${OUT_BASE}/_genie_assets}"
 FLUX_FILE="${FLUX_FILE:-/eos/experiment/sndlhc/MonteCarlo/FLUKA/neutrino_down_13TeV/SND_neutrinos_13TeV_down_19p95M_z481p22m_gsimple.root}"
@@ -62,7 +67,7 @@ stage_in() {
     local src="$1"
     local dst="$2"
     if [[ "${src}" == /eos/* ]]; then
-        xrdcp -f -s "$(eos_xrd_url "${src}")" "${dst}" || cp -f "${src}" "${dst}"
+        "${XRDCP}" -f -s "$(eos_xrd_url "${src}")" "${dst}" || cp -f "${src}" "${dst}"
     else
         cp -f "${src}" "${dst}"
     fi
@@ -73,7 +78,7 @@ stage_mkdir() {
     if [[ "${dir_path}" == /eos/* ]]; then
         local host
         host="$(eos_xrd_host "${dir_path}")"
-        xrdfs "${host}" mkdir -p "${dir_path}" 2>/dev/null || mkdir -p "${dir_path}"
+        "${XRDFS}" "${host}" mkdir -p "${dir_path}" 2>/dev/null || mkdir -p "${dir_path}"
     else
         mkdir -p "${dir_path}"
     fi
@@ -84,7 +89,7 @@ stage_out() {
     local dst="$2"
     stage_mkdir "$(dirname "${dst}")"
     if [[ "${dst}" == /eos/* ]]; then
-        xrdcp -f -s "${src}" "$(eos_xrd_url "${dst}")"
+        "${XRDCP}" -f -s "${src}" "$(eos_xrd_url "${dst}")"
     else
         cp -f "${src}" "${dst}"
     fi
@@ -96,9 +101,9 @@ stage_rm_work_dir() {
         local host
         host="$(eos_xrd_host "${dir_path}")"
         for f in charm.gst.root sndLHC.Genie-TGeant4.root sndLHC.Genie-TGeant4_MCEB.root sndLHC.Genie-TGeant4_MCEB_digCPP.root geofile_full.Genie-TGeant4.root ship.params.Genie-TGeant4.root; do
-            xrdfs "${host}" rm "${dir_path}/${f}" >/dev/null 2>&1 || true
+            "${XRDFS}" "${host}" rm "${dir_path}/${f}" >/dev/null 2>&1 || true
         done
-        xrdfs "${host}" rmdir "${dir_path}" >/dev/null 2>&1 || true
+        "${XRDFS}" "${host}" rmdir "${dir_path}" >/dev/null 2>&1 || true
     else
         rm -rf "${dir_path}"
     fi
@@ -174,14 +179,17 @@ case "${STAGE}" in
         SEED_SIM=$(( 200000 + PART ))
         mkdir -p "${WORK_DIR}/sim_out"
         echo "[INFO] Running run_simSND.py --Genie 4 -y ${YEAR} -n ${NEVENTS} -s ${SEED_SIM}..."
-        python3 "${VMCWORKDIR}/shipLHC/run_simSND.py" \
+        python3 -X faulthandler "${VMCWORKDIR}/shipLHC/run_simSND.py" \
             --Genie 4 \
             -f "${WORK_DIR}/charm.gst.root" \
             -y "${YEAR}" \
             -n "${NEVENTS}" \
             -s "${SEED_SIM}" \
-            -o "${WORK_DIR}/sim_out"
+            -o "${WORK_DIR}/sim_out" || true
 
+        for reqf in sndLHC.Genie-TGeant4.root geofile_full.Genie-TGeant4.root ship.params.Genie-TGeant4.root; do
+            [ -s "${WORK_DIR}/sim_out/${reqf}" ] || { echo "ERROR: simulation output ${reqf} missing" >&2; exit 3; }
+        done
         stage_out "${WORK_DIR}/charm.gst.root" "${WORK_EOS}/charm.gst.root"
         stage_out "${WORK_DIR}/sim_out/sndLHC.Genie-TGeant4.root" "${WORK_EOS}/sndLHC.Genie-TGeant4.root"
         stage_out "${WORK_DIR}/sim_out/geofile_full.Genie-TGeant4.root" "${WORK_EOS}/geofile_full.Genie-TGeant4.root"
@@ -192,13 +200,14 @@ case "${STAGE}" in
         stage_in "${WORK_EOS}/sndLHC.Genie-TGeant4.root" "${WORK_DIR}/sndLHC.Genie-TGeant4.root"
         stage_in "${WORK_EOS}/geofile_full.Genie-TGeant4.root" "${WORK_DIR}/geofile_full.Genie-TGeant4.root"
 
-        python3 "${VMCWORKDIR}/shipLHC/run_MCEventBuilder.py" \
+        python3 -X faulthandler "${VMCWORKDIR}/shipLHC/run_MCEventBuilder.py" \
             -f "${WORK_DIR}/sndLHC.Genie-TGeant4.root" \
             -g "${WORK_DIR}/geofile_full.Genie-TGeant4.root" \
             -o "${WORK_DIR}/sndLHC.Genie-TGeant4_MCEB.root" \
             -i 0 -n 0 \
-            --saveFirst25nsOnly
+            --saveFirst25nsOnly || true
 
+        [ -s "${WORK_DIR}/sndLHC.Genie-TGeant4_MCEB.root" ] || { echo "ERROR: MCEventBuilder output missing" >&2; exit 4; }
         stage_out "${WORK_DIR}/sndLHC.Genie-TGeant4_MCEB.root" "${WORK_EOS}/sndLHC.Genie-TGeant4_MCEB.root"
         ;;
 
@@ -207,11 +216,12 @@ case "${STAGE}" in
         stage_in "${WORK_EOS}/geofile_full.Genie-TGeant4.root" "${WORK_DIR}/geofile_full.Genie-TGeant4.root"
 
         export SNDSW_MUFI_DIGI_PROFILE="${SNDSW_MUFI_DIGI_PROFILE:-ti18}"
-        python3 "${VMCWORKDIR}/shipLHC/run_digiSND.py" \
+        python3 -X faulthandler "${VMCWORKDIR}/shipLHC/run_digiSND.py" \
             -f "${WORK_DIR}/sndLHC.Genie-TGeant4_MCEB.root" \
             -g "${WORK_DIR}/geofile_full.Genie-TGeant4.root" \
-            -cpp
+            -cpp || true
 
+        [ -s "${WORK_DIR}/sndLHC.Genie-TGeant4_MCEB_digCPP.root" ] || { echo "ERROR: digi output missing" >&2; exit 5; }
         stage_out "${WORK_DIR}/sndLHC.Genie-TGeant4_MCEB_digCPP.root" "${WORK_EOS}/sndLHC.Genie-TGeant4_MCEB_digCPP.root"
         ;;
 

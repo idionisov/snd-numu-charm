@@ -687,6 +687,30 @@ def init_worker(samples: Dict[str, List[Dict[str, Any]]]):
     _worker_samples = samples
 
 
+def apply_ds_time_window(ev: Dict[str, Any], window: float, ref_rank: int = 1) -> Dict[str, Any]:
+    """Drop DS hits arriving more than `window` ns after the reference time.
+
+    The reference is the `ref_rank`-th earliest DS hit time of the event (1 = earliest; a higher rank
+    protects against a single early stray hit). Hits without a time are kept. Events packed without
+    hit times ("t" missing) are returned unchanged.
+    """
+    t = ev.get("t")
+    if t is None or window is None or window <= 0:
+        return ev
+    tv = np.sort(t[np.isfinite(t)])
+    if tv.size == 0:
+        return ev
+    t_ref = tv[min(max(int(ref_rank), 1), tv.size) - 1]
+    keep = ~(t > t_ref + window)  # NaN times compare False, so they are kept
+    if keep.all():
+        return ev
+    out = dict(ev)
+    out["pos"], out["d"] = ev["pos"][:, keep], ev["d"][:, keep]
+    for k in ("vert", "system", "det_id", "t"):
+        out[k] = ev[k][keep]
+    return out
+
+
 def evaluate_multi_tol_sample(
     events: List[Dict[str, Any]],
     base_params: Dict[str, Any],
@@ -706,11 +730,17 @@ def evaluate_multi_tol_sample(
     delta_zDS3_max = base_params.get("delta_zDS3_max", 30.0)
     z_ds3 = base_params.get("z_ds3", 543.0)
 
+    ds_time_window = base_params.get("ds_time_window", 0.0)
+    ds_time_ref_rank = base_params.get("ds_time_ref_rank", 1)
+
     counts = {t: 0 for t in tolerances}
 
     for ev in events:
         if not ev.get("has_min_planes", True):
             continue
+        # optional time-window cleaning of the DS hits before the Hough search;
+        # the plane-count requirement below is re-checked on the cleaned hits
+        ev = apply_ds_time_window(ev, ds_time_window, ds_time_ref_rank)
 
         pos = ev["pos"]
         d = ev["d"]
@@ -875,6 +905,35 @@ def evaluate_multi_tol_sample(
     return counts
 
 
+def build_hough_pair(params: Dict[str, Any]) -> Tuple["StandaloneHough", "StandaloneHough"]:
+    """Build the (ZY, ZX) Hough spaces for a tuning configuration."""
+    tgt_xz = params.get("target_window_xz", (-50.0, -3.0))
+    tgt_yz = params.get("target_window_yz", (5.0, 60.0))
+    common = dict(
+        z_offset=430.0,
+        h_format=params["h_format"],
+        det_zlen=80.0,
+        smooth_full=params["smooth_full"],
+        sigma=params["sigma"],
+        truncate=params["truncate"],
+        n_quantile=0.5,
+        res=5.0,
+        max_angle=params.get("max_angle", 0.175),
+        z_target=params.get("z_target", 352.0),
+    )
+    h_zy = StandaloneHough(
+        n_yH=params["n_yH"], yH_range=params["yH_range_yz"],
+        n_xH=params["n_xH"], xH_range=params["xH_range_yz"],
+        target_window=tgt_yz, **common,
+    )
+    h_zx = StandaloneHough(
+        n_yH=params["n_yH"], yH_range=params["yH_range_xz"],
+        n_xH=params["n_xH"], xH_range=params["xH_range_xz"],
+        target_window=tgt_xz, **common,
+    )
+    return h_zy, h_zx
+
+
 def evaluate_grouped_config(params: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Worker function to evaluate a base configuration across multiple tolerances in a single pass."""
     global _worker_samples
@@ -882,49 +941,7 @@ def evaluate_grouped_config(params: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     t0 = time.time()
     tolerances = params["tolerances"]
-
-    tgt_xz = params.get("target_window_xz", (-50.0, -3.0))
-    tgt_yz = params.get("target_window_yz", (5.0, 60.0))
-    max_angle = params.get("max_angle", 0.175)
-    z_target = params.get("z_target", 352.0)
-    z_offset = 430.0
-    det_zlen = 80.0
-
-    h_zy = StandaloneHough(
-        n_yH=params["n_yH"],
-        yH_range=params["yH_range_yz"],
-        n_xH=params["n_xH"],
-        xH_range=params["xH_range_yz"],
-        z_offset=z_offset,
-        h_format=params["h_format"],
-        det_zlen=det_zlen,
-        smooth_full=params["smooth_full"],
-        sigma=params["sigma"],
-        truncate=params["truncate"],
-        n_quantile=0.5,
-        res=5.0,
-        target_window=tgt_yz,
-        max_angle=max_angle,
-        z_target=z_target,
-    )
-
-    h_zx = StandaloneHough(
-        n_yH=params["n_yH"],
-        yH_range=params["yH_range_xz"],
-        n_xH=params["n_xH"],
-        xH_range=params["xH_range_xz"],
-        z_offset=z_offset,
-        h_format=params["h_format"],
-        det_zlen=det_zlen,
-        smooth_full=params["smooth_full"],
-        sigma=params["sigma"],
-        truncate=params["truncate"],
-        n_quantile=0.5,
-        res=5.0,
-        target_window=tgt_xz,
-        max_angle=max_angle,
-        z_target=z_target,
-    )
+    h_zy, h_zx = build_hough_pair(params)
 
     genie_sig = samples.get("genie_sig", [])
     pgun_sig = samples.get("pgun_sig", [])

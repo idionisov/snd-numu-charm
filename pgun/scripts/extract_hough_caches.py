@@ -182,9 +182,15 @@ def extract_pmu_background(out_cache="pgun/cache_pmu_bkg_500ev.pkl", max_events=
     return events
 
 
-def extract_genie_background(out_cache="pgun/cache_genie_bkg_500ev.pkl", max_events=500, geo_file=None):
+def extract_genie_background(
+    out_cache="pgun/cache_genie_bkg_500ev.pkl",
+    max_events=500,
+    partitions_dir="/eos/user/i/idioniso/snd-numu-charm/prefiltered/newP8/houghTuning-nonsig",
+    dig_file="sndLHC.Genie-TGeant4_MCEB_dig_2MuTrks_truth.root",
+    geo_file=None,
+):
     geo_path = resolve_geofile("/eos/user/i/idioniso/snd-numu-charm/data/newP8/1", geo_file)
-    print(f"Extracting Genie background across partitions using {geo_path}...")
+    print(f"Extracting Genie background from {partitions_dir} ({dig_file}) using {geo_path}...")
     geo = SndlhcGeo.GeoInterface(geo_path)
     bar_geo = get_bar_geometry(geo)
 
@@ -193,10 +199,10 @@ def extract_genie_background(out_cache="pgun/cache_genie_bkg_500ev.pkl", max_eve
     z_last = 520.0
     det_zlen = z_last - z_first
 
-    for part in range(1, 1000):
+    for part in range(1, 1001):
         if len(events) >= max_events:
             break
-        file_path = f"/eos/user/i/idioniso/snd-numu-charm/prefiltered/newP8/houghTuning-nonsig/{part}/sndLHC.Genie-TGeant4_MCEB_dig_2MuTrks_truth.root"
+        file_path = os.path.join(partitions_dir, str(part), dig_file)
         if not os.path.exists(file_path):
             continue
 
@@ -273,11 +279,12 @@ def extract_genie_signal(
     out_cache="pgun/tuning_cache_genie_341ev.pkl",
     max_events=500,
     partitions_dir="/eos/user/i/idioniso/snd-numu-charm/prefiltered/newP8/essentials-direct",
+    dig_file="sndLHC.Genie-TGeant4_MCEB_dig_2MuTrks_truth.root",
     geo_file=None,
     min_ds_hits=6,
 ):
     geo_path = resolve_geofile(partitions_dir, geo_file)
-    print(f"Extracting GENIE signal from {partitions_dir} using {geo_path} ...")
+    print(f"Extracting GENIE signal from {partitions_dir} ({dig_file}) using {geo_path} ...")
     geo = SndlhcGeo.GeoInterface(geo_path)
     bar_geo = get_bar_geometry(geo)
 
@@ -289,8 +296,7 @@ def extract_genie_signal(
     for part in range(1, 2000):
         if len(events) >= max_events:
             break
-        file_path = os.path.join(partitions_dir, str(part),
-                                 "sndLHC.Genie-TGeant4_MCEB_dig_2MuTrks_truth.root")
+        file_path = os.path.join(partitions_dir, str(part), dig_file)
         if not os.path.exists(file_path):
             continue
 
@@ -404,6 +410,10 @@ if __name__ == "__main__":
     parser.add_argument("--all",        action="store_true", help="Extract all four caches")
     parser.add_argument("--out-dir",    default=EOS_CACHE,   help=f"Output directory (default: {EOS_CACHE})")
     parser.add_argument("--max-events", type=int, default=500, help="Max events per cache (default: 500)")
+    parser.add_argument("--genie-sig-dir", default="/eos/user/i/idioniso/snd-numu-charm/prefiltered/newP8/essentials-direct")
+    parser.add_argument("--genie-bkg-dir", default="/eos/user/i/idioniso/snd-numu-charm/prefiltered/newP8/houghTuning-nonsig")
+    parser.add_argument("--dig-file", default="sndLHC.Genie-TGeant4_MCEB_dig_2MuTrks_truth.root")
+    parser.add_argument("--pgun-file", default="/eos/user/i/idioniso/snd-numu-charm/data/pgun_antiD0_test/sndLHC.PG_-421-TGeant4.root")
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -414,16 +424,21 @@ if __name__ == "__main__":
         extract_genie_signal(
             out_cache=os.path.join(args.out_dir, "tuning_cache_genie_341ev.pkl"),
             max_events=args.max_events,
+            partitions_dir=args.genie_sig_dir,
+            dig_file=args.dig_file,
         )
     if do_all or args.pgun_sig:
         extract_pgun_signal(
             out_cache=os.path.join(args.out_dir, "tuning_cache_500ev.pkl"),
             max_events=args.max_events,
+            pgun_file=args.pgun_file,
         )
     if do_all or args.genie_bkg:
         extract_genie_background(
             out_cache=os.path.join(args.out_dir, "cache_genie_bkg_500ev.pkl"),
             max_events=args.max_events,
+            partitions_dir=args.genie_bkg_dir,
+            dig_file=args.dig_file,
         )
     if do_all or args.pmu_bkg:
         extract_pmu_background(

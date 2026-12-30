@@ -69,7 +69,16 @@ def _init_worker(geofile: str):
     ROOT.gEnv.SetValue("XNet.ConnectTimeout", 20)
     ROOT.gEnv.SetValue("XNet.RequestTimeout", 60)
     ROOT.gEnv.SetValue("XNet.MaxRedirects", 5)
-    _bm._init_worker(_resolve_root_url(geofile))
+    # Silence C++ Cling -Winconsistent-missing-override spam from Scifi.h / MuFilter.h across workers
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    saved_stderr = os.dup(2)
+    try:
+        os.dup2(devnull_fd, 2)
+        _bm._init_worker(_resolve_root_url(geofile))
+    finally:
+        os.dup2(saved_stderr, 2)
+        os.close(saved_stderr)
+        os.close(devnull_fd)
 
 
 def _resolve_root_url(path: str) -> str:

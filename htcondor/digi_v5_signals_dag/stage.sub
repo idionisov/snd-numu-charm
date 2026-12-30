@@ -2,10 +2,19 @@
 universe              = vanilla
 executable            = run_stage.sh
 arguments             = $(stage) $(part) $(year) $(nevents) $(gst_source) $(gst_offset) $(clean_work) $(out_base)
+environment           = "REPO_DIR=$(repo_dir) DAG_DIR=$(dag_dir)"
 
 output                = out/sig_$(stage)_part$(part)_$(ClusterId).out
 error                 = err/sig_$(stage)_part$(part)_$(ClusterId).err
 log                   = log/sig_$(stage)_part$(part)_$(ClusterId).log
+
+getenv                = False
+notification          = Never
+requirements          = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour           = "$(flavour)"
++AccountingGroup      = "group_u_SNDLHC.users"
+MY.JobRequiresAFS     = True
 
 should_transfer_files = YES
 when_to_transfer_output = ON_EXIT
@@ -14,6 +23,5 @@ transfer_input_files  = sndswEnv.sh, add_gst_aux.py, gconfig/DecayConfigPy8.C
 request_cpus          = 1
 request_memory        = $(req_mem)
 request_disk          = 4000000
-+JobFlavour           = "$(flavour)"
 
 queue

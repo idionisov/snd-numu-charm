@@ -1,20 +1,23 @@
 #!/bin/bash
 # Count completed track and prefilter outputs for digi_v5_post_dag on EOS.
-# Usage: ./status_digi_v5_post.sh [all|nu14|nu12|signals] [tag=default]
+# Usage: ./status_digi_v5_post.sh [all|nu14|nu12|signals|pmu2022] [tag=default]
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 SAMPLE="${1:-all}"
 TAG="${2:-default}"
 EOS="/eos/user/i/idioniso/snd-numu-charm"
-TRK_NAME="sndLHC.Genie-TGeant4_MCEB_digCPP_2MuTrks_truth.root"
 
 case "${SAMPLE}" in
-    all) SAMPLES=(nu14 nu12 signals) ;;
-    nu14|nu12|signals) SAMPLES=("${SAMPLE}") ;;
-    *) echo "Unknown sample ${SAMPLE} (all|nu14|nu12|signals)" >&2; exit 1 ;;
+    all) SAMPLES=(nu14 nu12 signals pmu2022) ;;
+    nu14|nu12|signals|pmu2022|pmu)
+        [ "${SAMPLE}" = "pmu" ] && SAMPLE="pmu2022"
+        SAMPLES=("${SAMPLE}")
+        ;;
+    *) echo "Unknown sample ${SAMPLE} (all|nu14|nu12|signals|pmu2022)" >&2; exit 1 ;;
 esac
 
 for s in "${SAMPLES[@]}"; do
+    TRK_NAME="sndLHC.Genie-TGeant4_MCEB_digCPP_2MuTrks_truth.root"
     case "${s}" in
         nu14)
             ARGS="${REPO_DIR}/htcondor/digi_v5_dag/args_nu14_volTarget_1000.txt"
@@ -28,6 +31,12 @@ for s in "${SAMPLES[@]}"; do
             ARGS="${SCRIPT_DIR}/args_signals_256.txt"
             [ -f "${ARGS}" ] || seq 1 256 > "${ARGS}"
             DEF_TRK="${EOS}/data/digi_v5_signals"
+            ;;
+        pmu2022)
+            ARGS="${SCRIPT_DIR}/args_pmu2022_122.txt"
+            [ -f "${ARGS}" ] || seq 1 122 > "${ARGS}"
+            DEF_TRK="${EOS}/data/digi_v5_2022_pmu"
+            TRK_NAME="sndLHC.Ntuple-TGeant4_MCEB_digCPP_2MuTrks_truth.root"
             ;;
     esac
     if [ "${TAG}" = "default" ]; then

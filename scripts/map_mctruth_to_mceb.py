@@ -225,8 +225,11 @@ def map_and_transplant_single_file(
 
     # Fast event header scan by deactivating all heavy branches during index build
     t_cbm_truth.SetBranchStatus("*", 0)
-    t_cbm_truth.SetBranchStatus("EventHeader*", 1)
-    t_cbm_truth.SetBranchStatus("MCEventHeader*", 1)
+    truth_bnames = [b.GetName() for b in t_cbm_truth.GetListOfBranches()]
+    if any(name.startswith("EventHeader") for name in truth_bnames):
+        t_cbm_truth.SetBranchStatus("EventHeader*", 1)
+    if any(name.startswith("MCEventHeader") for name in truth_bnames):
+        t_cbm_truth.SetBranchStatus("MCEventHeader*", 1)
 
     n_truth = t_cbm_truth.GetEntries()
     lo, hi = 0, n_truth
@@ -270,6 +273,24 @@ def map_and_transplant_single_file(
         # Copy input MCEB file to temp_out to retain full content & cycle 1
         shutil.copyfile(input_mceb_path, temp_out)
 
+        # Pick the earliest complete cbmsim cycle (max entries) via a detached read pass
+        # so partial AutoSave cbmsim;1 cycles never truncate >8650-entry productions.
+        best_cbm_cycle = None
+        f_chk = ROOT.TFile.Open(temp_out, "READ")
+        if f_chk and not f_chk.IsZombie():
+            cbm_keys = [k for k in f_chk.GetListOfKeys() if k.GetName() == "cbmsim"]
+            if len(cbm_keys) > 1:
+                cycle_counts = []
+                for k in cbm_keys:
+                    t_k = k.ReadObj()
+                    if t_k:
+                        t_k.SetDirectory(0)
+                        cycle_counts.append((k.GetCycle(), int(t_k.GetEntries())))
+                if cycle_counts:
+                    max_ent = max(ent for _, ent in cycle_counts)
+                    best_cbm_cycle = min(cyc for cyc, ent in cycle_counts if ent == max_ent)
+            f_chk.Close()
+
         f_up = ROOT.TFile.Open(temp_out, "UPDATE")
         if not f_up or f_up.IsZombie():
             f_truth.Close()
@@ -277,7 +298,7 @@ def map_and_transplant_single_file(
             res["error"] = f"Could not open temp file {temp_out} in UPDATE mode"
             return res
 
-        t_old = f_up.Get("cbmsim;1") or f_up.Get("cbmsim")
+        t_old = f_up.Get(f"cbmsim;{best_cbm_cycle}") if best_cbm_cycle is not None else f_up.Get("cbmsim")
         if not t_old:
             f_up.Close()
             f_truth.Close()

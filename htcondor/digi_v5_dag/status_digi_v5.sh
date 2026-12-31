@@ -1,31 +1,36 @@
 #!/bin/bash
 # Count per-stage outputs of digi_v5 samples on EOS.
-#   status_digi_v5.sh [both|nu14|nu12|nu14_official|nu12_official] [args_file]
-# Use DIGI_V5_CHECK_TRUTH=1 to inspect *_MCEB_digCPP.root headers for mctruth + cbmsim;2.
+#   status_digi_v5.sh [both|nu14|nu12|nu14_official|nu12_official|pmu2022] [args_file]
+# Use DIGI_V5_CHECK_TRUTH=1 to inspect *_MCEB_digCPP.root headers for mctruth + matching cbmsim.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SAMPLE="${1:-both}"
 ARGS_OVERRIDE="${2:-}"
 D="/eos/user/i/idioniso/snd-numu-charm/data"
-STEM="Genie-TGeant4"
 
 case "${SAMPLE}" in
     both|all) SAMPLES=(nu14 nu12) ;;
-    nu14|nu12|nu14_official|nu12_official) SAMPLES=("${SAMPLE}") ;;
-    *) echo "unknown sample ${SAMPLE} (expected both | nu14 | nu12 | nu14_official | nu12_official)" >&2; exit 1 ;;
+    nu14|nu12|nu14_official|nu12_official|pmu2022|pmu)
+        [ "${SAMPLE}" = "pmu" ] && SAMPLE="pmu2022"
+        SAMPLES=("${SAMPLE}") ;;
+    *) echo "unknown sample ${SAMPLE} (expected both | nu14 | nu12 | nu14_official | nu12_official | pmu2022)" >&2; exit 1 ;;
 esac
 
 for s in "${SAMPLES[@]}"; do
+    STEM="Genie-TGeant4"
     case "${s}" in
         nu14)          OUT="$D/digi_v5_2022_nu14" ;;
         nu12)          OUT="$D/digi_v5_2022_nu12" ;;
         nu14_official) OUT="$D/digi_v5_2022_nu14_official" ;;
         nu12_official) OUT="$D/digi_v5_2022_nu12_official" ;;
+        pmu2022)       OUT="$D/digi_v5_2022_pmu"; STEM="Ntuple-TGeant4" ;;
     esac
     DAG="${SCRIPT_DIR}/digi_v5_${s}.dag"
     if [ -n "${ARGS_OVERRIDE}" ]; then
         PARTS=$(grep -v '^\s*$' "${ARGS_OVERRIDE}")
     elif [ -f "${DAG}" ]; then
         PARTS=$(sed -n 's/^JOB SIM_\([0-9]*\) .*/\1/p' "${DAG}")
+    elif [ "${s}" = "pmu2022" ]; then
+        PARTS=$(seq 1 122)
     else
         PARTS=$(grep -v '^\s*$' "${SCRIPT_DIR}/args_nu14_volTarget_1000.txt")
     fi
@@ -44,7 +49,11 @@ for s in "${SAMPLES[@]}"; do
 import sys, ROOT
 ROOT.gErrorIgnoreLevel = ROOT.kError
 f = ROOT.TFile.Open(sys.argv[1])
-sys.exit(0 if (f and not f.IsZombie() and f.GetKey("mctruth") and f.GetKey("cbmsim", 2)) else 1)
+if not f or f.IsZombie() or not f.GetKey("mctruth"):
+    sys.exit(1)
+c = f.Get("cbmsim"); m = f.Get("mctruth")
+ok = bool(c and m and c.GetEntries() > 0 and c.GetEntries() == m.GetEntries() and c.GetBranch("MCTrack"))
+sys.exit(0 if ok else 1)
 EOF
                 then
                     n[truth]=$((n[truth] + 1))

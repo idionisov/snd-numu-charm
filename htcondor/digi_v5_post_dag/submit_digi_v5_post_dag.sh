@@ -5,6 +5,7 @@
 # Examples:
 #   ./submit_digi_v5_post_dag.sh --dry-run
 #   ./submit_digi_v5_post_dag.sh                         # submits nu14 + nu12 + signals
+#   ./submit_digi_v5_post_dag.sh -s pmu2022              # submits passing muons (parts 1-122)
 #   ./submit_digi_v5_post_dag.sh -s signals -p 1-5       # smoke subset
 #   ./submit_digi_v5_post_dag.sh --tag joint --par /path/to/TrackingParams_joint.xml
 # ==============================================================================
@@ -27,8 +28,11 @@ done
 
 case "${SAMPLE}" in
     all) SAMPLES=(nu14 nu12 signals) ;;
-    nu14|nu12|signals|forced_sig) SAMPLES=("${SAMPLE}") ;;
-    *) echo "ERROR: unknown --sample '${SAMPLE}' (all | nu14 | nu12 | signals)" >&2; exit 1 ;;
+    nu14|nu12|signals|forced_sig|pmu2022|pmu)
+        [ "${SAMPLE}" = "pmu" ] && SAMPLE="pmu2022"
+        SAMPLES=("${SAMPLE}")
+        ;;
+    *) echo "ERROR: unknown --sample '${SAMPLE}' (all | nu14 | nu12 | signals | pmu2022)" >&2; exit 1 ;;
 esac
 
 if [ "${DRY}" != "1" ] && ! command -v condor_submit_dag >/dev/null 2>&1; then

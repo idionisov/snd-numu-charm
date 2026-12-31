@@ -25,6 +25,9 @@
 #   GENIE_PATTERN        printf pattern with one %s for GENIE gst/ghep input dir
 #   OUT_PATTERN          printf pattern with one %s for partition output dir
 #   SIM_SOURCE_PATTERN   optional existing sim dir to link instead of running G4
+#   PMU_RAW / PMU_GEO    single raw FLUKA/G4 file + geofile for chunked pmu2022
+#   CHUNK_EVENTS         events per chunk for pmu2022 (links SIM, streams [i, i+n))
+#   FILE_STEM            filename stem (default Genie-TGeant4; Ntuple-TGeant4 for pmu)
 #   TRUTH_CONFIG         relative path in REPO_DIR for map_mctruth_to_mceb.py
 # ==============================================================================
 set -eo pipefail
@@ -169,7 +172,24 @@ ROOT.gErrorIgnoreLevel = ROOT.kError
 f = ROOT.TFile.Open(sys.argv[1])
 if not f or f.IsZombie():
     sys.exit(1)
-ok = bool(f.GetKey("mctruth") and f.GetKey("cbmsim", 2))
+if not f.GetKey("mctruth"):
+    sys.exit(1)
+cbm_keys = [k for k in f.GetListOfKeys() if k.GetName() == "cbmsim"]
+max_cbm_entries = 0
+for k in cbm_keys:
+    t_k = k.ReadObj()
+    if t_k:
+        t_k.SetDirectory(0)
+        max_cbm_entries = max(max_cbm_entries, int(t_k.GetEntries()))
+cbm = f.Get("cbmsim")
+mt = f.Get("mctruth")
+ok = bool(
+    cbm and mt
+    and cbm.GetEntries() > 0
+    and cbm.GetEntries() == mt.GetEntries()
+    and cbm.GetEntries() >= max_cbm_entries
+    and cbm.GetBranch("MCTrack")
+)
 sys.exit(0 if ok else 1)
 EOF
 }
@@ -178,6 +198,18 @@ EOF
 case "${STAGE}" in
 sim)
     done_already "${OUT_DIR}/${SIM}"
+    if [ -n "${PMU_RAW:-}" ]; then
+        [ -n "${PMU_GEO:-}" ] || { echo "ERROR: PMU_GEO must be set with PMU_RAW" >&2; exit 2; }
+        [ "$(eos_size "${PMU_RAW}")" -gt 0 ] 2>/dev/null || [ -s "${PMU_RAW}" ] || { echo "ERROR: missing PMU_RAW ${PMU_RAW}" >&2; exit 2; }
+        [ "$(eos_size "${PMU_GEO}")" -gt 0 ] 2>/dev/null || [ -s "${PMU_GEO}" ] || { echo "ERROR: missing PMU_GEO ${PMU_GEO}" >&2; exit 2; }
+        mkdir -p "${OUT_DIR}"
+        ln -sfn "${PMU_RAW}" "${OUT_DIR}/${SIM}"
+        ln -sfn "${PMU_GEO}" "${OUT_DIR}/${GEO}"
+        echo " ~ linked ${OUT_DIR}/${SIM} -> ${PMU_RAW}"
+        echo " ~ linked ${OUT_DIR}/${GEO} -> ${PMU_GEO}"
+        echo " ~ [SUCCESS] stage 'sim' (linked pmu2022 raw input), partition ${PARTITION} at $(date)"
+        exit 0
+    fi
     if [ -n "${SIM_SOURCE_PATTERN:-}" ]; then
         SRC_DIR=$(printf "${SIM_SOURCE_PATTERN}" "${PARTITION}")
         [ -s "${SRC_DIR}/${SIM}" ] && [ -s "${SRC_DIR}/${GEO}" ] || { echo "ERROR: no simulation in ${SRC_DIR}" >&2; exit 2; }
@@ -213,9 +245,20 @@ sim)
 mceb)
     done_already "${OUT_DIR}/${MCEB}"
     fetch "${OUT_DIR}/${GEO}"
-    fetch "${OUT_DIR}/${SIM}"
+    if [ -n "${CHUNK_EVENTS:-}" ]; then
+        SIM_SRC="${OUT_DIR}/${SIM}"
+        [ -L "${SIM_SRC}" ] && SIM_SRC="$(readlink -f "${SIM_SRC}" 2>/dev/null || echo "${SIM_SRC}")"
+        [ "$(eos_size "${SIM_SRC}")" -gt 0 ] 2>/dev/null || [ -s "${SIM_SRC}" ] || { echo "ERROR: missing input ${OUT_DIR}/${SIM}" >&2; exit 2; }
+        START_EVT=$(( (PARTITION - 1) * CHUNK_EVENTS ))
+        MCEB_IN="$(eos_url "${SIM_SRC}")"
+        MCEB_RANGE=(-i "${START_EVT}" -n "${CHUNK_EVENTS}")
+    else
+        fetch "${OUT_DIR}/${SIM}"
+        MCEB_IN="${WORK}/${SIM}"
+        MCEB_RANGE=()
+    fi
     python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_MCEventBuilder.py" \
-        -f "${WORK}/${SIM}" -g "${WORK}/${GEO}" -o "${WORK}/${MCEB}" --saveFirst25nsOnly || true
+        -f "${MCEB_IN}" -g "${WORK}/${GEO}" -o "${WORK}/${MCEB}" "${MCEB_RANGE[@]}" --saveFirst25nsOnly || true
     [ -s "${WORK}/${MCEB}" ] || { echo "ERROR: MCEventBuilder failed" >&2; exit 4; }
     check_cbmsim "${WORK}/${MCEB}" || { echo "ERROR: ${MCEB} has empty/corrupt cbmsim" >&2; exit 4; }
     python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${MCEB}" points --max-span 40
@@ -238,17 +281,28 @@ truth)
     if [ "${FORCE:-0}" != "1" ] && { [ "$(eos_size "${OUT_DIR}/${DIG}")" -gt 0 ] 2>/dev/null || [ -s "${OUT_DIR}/${DIG}" ]; }; then
         DIG_CHECK_URL="$(eos_url "${OUT_DIR}/${DIG}")"
         if check_truth_ready "${DIG_CHECK_URL}" 2>/dev/null; then
-            echo " ~ [SKIP] ${OUT_DIR}/${DIG} already has mctruth and cbmsim;2 (FORCE=1 to rerun)"
+            echo " ~ [SKIP] ${OUT_DIR}/${DIG} already has valid mctruth and full cbmsim (FORCE=1 to rerun)"
             exit 0
         fi
     fi
     fetch "${OUT_DIR}/${DIG}"
-    fetch "${OUT_DIR}/${SIM}"
+    if [ -n "${CHUNK_EVENTS:-}" ]; then
+        SIM_SRC="${OUT_DIR}/${SIM}"
+        [ -L "${SIM_SRC}" ] && SIM_SRC="$(readlink -f "${SIM_SRC}" 2>/dev/null || echo "${SIM_SRC}")"
+        [ "$(eos_size "${SIM_SRC}")" -gt 0 ] 2>/dev/null || [ -s "${SIM_SRC}" ] || { echo "ERROR: missing input ${OUT_DIR}/${SIM}" >&2; exit 2; }
+        START_EVT=$(( (PARTITION - 1) * CHUNK_EVENTS ))
+        TRUTH_IN="$(eos_url "${SIM_SRC}")"
+        TRUTH_RANGE=(--truth-entry-range "${START_EVT}" "${CHUNK_EVENTS}")
+    else
+        fetch "${OUT_DIR}/${SIM}"
+        TRUTH_IN="${WORK}/${SIM}"
+        TRUTH_RANGE=()
+    fi
     python3 -X faulthandler "${REPO_DIR}/scripts/map_mctruth_to_mceb.py" \
-        -t "${WORK}/${SIM}" -i "${WORK}/${DIG}" -o "${WORK}/${DIG}" \
+        -t "${TRUTH_IN}" -i "${WORK}/${DIG}" -o "${WORK}/${DIG}" \
         -c "${REPO_DIR}/${TRUTH_CONFIG}" \
-        --transplant MCTrack -f
-    check_truth_ready "${WORK}/${DIG}" || { echo "ERROR: mctruth/cbmsim;2 missing in ${DIG}" >&2; exit 6; }
+        --transplant MCTrack "${TRUTH_RANGE[@]}" -f
+    check_truth_ready "${WORK}/${DIG}" || { echo "ERROR: mctruth/cbmsim entry check failed in ${DIG}" >&2; exit 6; }
     python3 "${SCRIPT_DIR}/check_time_window.py" "${WORK}/${DIG}" digis --max-span 40
     put "${WORK}/${DIG}" "${OUT_DIR}"
     ;;

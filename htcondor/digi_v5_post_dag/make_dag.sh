@@ -7,6 +7,7 @@
 #   nu14        /eos/user/i/idioniso/snd-numu-charm/data/digi_v5_2022_nu14/%s (parts 1-1000)
 #   nu12        /eos/user/i/idioniso/snd-numu-charm/data/digi_v5_2022_nu12/%s (parts 1-1000)
 #   signals     /eos/user/i/idioniso/snd-numu-charm/data/digi_v5_signals/%s    (parts 1-256)
+#   pmu2022     /eos/user/i/idioniso/snd-numu-charm/data/digi_v5_2022_pmu/%s  (parts 1-122)
 # ==============================================================================
 set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 EOS="/eos/user/i/idioniso/snd-numu-charm"
+EXTRA_ENV=""
 case "${SAMPLE}" in
     nu14)
         DEFAULT_ARGS="${REPO_DIR}/htcondor/digi_v5_dag/args_nu14_volTarget_1000.txt"
@@ -51,8 +53,15 @@ case "${SAMPLE}" in
         [ -f "${DEFAULT_ARGS}" ] || seq 1 256 > "${DEFAULT_ARGS}"
         IN_PATTERN="${EOS}/data/digi_v5_signals/%s"
         ;;
+    pmu2022|pmu)
+        SAMPLE="pmu2022"
+        DEFAULT_ARGS="${SCRIPT_DIR}/args_pmu2022_122.txt"
+        [ -f "${DEFAULT_ARGS}" ] || seq 1 122 > "${DEFAULT_ARGS}"
+        IN_PATTERN="${EOS}/data/digi_v5_2022_pmu/%s"
+        EXTRA_ENV="FILE_STEM=Ntuple-TGeant4 SAMPLE_TYPE=passing_muon PMU_SCALING=68.6 SAVE_CUTFLOW=1"
+        ;;
     *)
-        echo "Unknown sample '${SAMPLE}' (nu14 | nu12 | signals)" >&2
+        echo "Unknown sample '${SAMPLE}' (nu14 | nu12 | signals | pmu2022)" >&2
         exit 1
         ;;
 esac
@@ -88,7 +97,7 @@ else
     )
 fi
 
-ENV_VARS="FORCE=${FORCE} IN_PATTERN=${IN_PATTERN} TRK_OUT_PATTERN=${TRK_OUT_PATTERN} PRE_OUT_PATTERN=${PRE_OUT_PATTERN} PAR_FILE=${PAR_FILE} CUTSET=essentials"
+ENV_VARS="FORCE=${FORCE} IN_PATTERN=${IN_PATTERN} TRK_OUT_PATTERN=${TRK_OUT_PATTERN} PRE_OUT_PATTERN=${PRE_OUT_PATTERN} PAR_FILE=${PAR_FILE} CUTSET=essentials${EXTRA_ENV:+ ${EXTRA_ENV}}"
 
 {
     echo "# digi_v5_post_${SAMPLE} (TRACK -> PREFILTER essentials), tag=${TAG}, written $(date)"
@@ -98,6 +107,10 @@ ENV_VARS="FORCE=${FORCE} IN_PATTERN=${IN_PATTERN} TRK_OUT_PATTERN=${TRK_OUT_PATT
         prev=""
         for row in "${STAGES[@]}"; do
             read -r stage flavour memory disk <<< "${row}"
+            if [ "${SAMPLE}" = "pmu2022" ]; then
+                [ "${stage}" = "track" ] && flavour="longlunch"
+                [ "${stage}" = "prefilter" ] && flavour="microcentury"
+            fi
             node="${stage^^}_${p}"
             echo "JOB ${node} stage.sub"
             echo "VARS ${node} sample=\"digi_v5_post_${SAMPLE}_${TAG}\" stage=\"${stage}\" partition=\"${p}\" flavour=\"${flavour}\" memory=\"${memory}\" disk=\"${disk}\" repo_dir=\"${REPO_DIR}\" dag_dir=\"${SCRIPT_DIR}\" env_vars=\"${ENV_VARS}\""
@@ -108,9 +121,14 @@ ENV_VARS="FORCE=${FORCE} IN_PATTERN=${IN_PATTERN} TRK_OUT_PATTERN=${TRK_OUT_PATT
         done
         echo
     done
-    echo "MAXJOBS track 400"
-    if [ "${TRACK_ONLY}" != "1" ]; then
-        echo "MAXJOBS prefilter 400"
+    if [ "${SAMPLE}" = "pmu2022" ]; then
+        echo "MAXJOBS track 122"
+        [ "${TRACK_ONLY}" != "1" ] && echo "MAXJOBS prefilter 122"
+    else
+        echo "MAXJOBS track 400"
+        if [ "${TRACK_ONLY}" != "1" ]; then
+            echo "MAXJOBS prefilter 400"
+        fi
     fi
 } > "${DAG}"
 

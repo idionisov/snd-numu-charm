@@ -35,9 +35,11 @@ IN_DIR=$(printf "${IN_PATTERN}" "${PARTITION}")
 TRK_OUT_DIR=$(printf "${TRK_OUT_PATTERN}" "${PARTITION}")
 PRE_OUT_DIR=$(printf "${PRE_OUT_PATTERN}" "${PARTITION}")
 
-DIG="sndLHC.Genie-TGeant4_MCEB_digCPP.root"
-TRK="sndLHC.Genie-TGeant4_MCEB_digCPP_2MuTrks_truth.root"
-GEO="geofile_full.Genie-TGeant4.root"
+FILE_STEM="${FILE_STEM:-Genie-TGeant4}"
+DIG="sndLHC.${FILE_STEM}_MCEB_digCPP.root"
+TRK="sndLHC.${FILE_STEM}_MCEB_digCPP_2MuTrks_truth.root"
+GEO="geofile_full.${FILE_STEM}.root"
+CUTFLOW_OUT_DIR="${CUTFLOW_OUT_DIR:-$(dirname "${PRE_OUT_DIR}")/cutflows}"
 
 # Tracking + PreFilter require the sw-numucharm release (dimuon_DS + sndRecoTrack::getPointAtZ)
 source "${REPO_DIR}/htcondor/dimuon_tracking/sndswEnv.sh"
@@ -164,15 +166,27 @@ prefilter)
     done_already "${PRE_OUT_DIR}/${TRK}"
     fetch "${TRK_OUT_DIR}/${TRK}"
     fetch "${IN_DIR}/${GEO}"
-    python3 -X faulthandler "${REPO_DIR}/scripts/prefilter.py" \
-        -i "${WORK}/${TRK}" \
-        -o "${WORK}/pre_${TRK}" \
-        --cutset "${CUTSET}" \
-        --config "${CUT_CFG}" \
-        --no-symlinks \
+    PREFILTER_ARGS=(
+        -i "${WORK}/${TRK}"
+        -o "${WORK}/pre_${TRK}"
+        --cutset "${CUTSET}"
+        --config "${CUT_CFG}"
+        --sample-type "${SAMPLE_TYPE:-neutrino}"
+        --nu-scaling "${NU_SCALING:-0.004573333333333333}"
+        --pmu-scaling "${PMU_SCALING:-68.6}"
+        --no-symlinks
         -j 1
+    )
+    if [ "${SAVE_CUTFLOW:-0}" = "1" ]; then
+        PREFILTER_ARGS+=(--cutflow "${WORK}/cutflow_part${PARTITION}.root")
+    fi
+    python3 -X faulthandler "${REPO_DIR}/scripts/prefilter.py" "${PREFILTER_ARGS[@]}"
     [ -s "${WORK}/pre_${TRK}" ] || { echo "ERROR: prefilter output missing" >&2; exit 4; }
     mv -f "${WORK}/pre_${TRK}" "${WORK}/${TRK}"
+    if [ "${SAVE_CUTFLOW:-0}" = "1" ]; then
+        [ -s "${WORK}/cutflow_part${PARTITION}.root" ] || { echo "ERROR: cutflow output missing" >&2; exit 4; }
+        put "${WORK}/cutflow_part${PARTITION}.root" "${CUTFLOW_OUT_DIR}"
+    fi
     put "${WORK}/${TRK}" "${PRE_OUT_DIR}"
     ;;
 

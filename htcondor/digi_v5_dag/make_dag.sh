@@ -15,6 +15,8 @@
 #                   -> /eos/user/i/idioniso/snd-numu-charm/data/digi_v5_2022_nu14_official
 #   nu12_official   Link existing 2022_down official nu12 sim, rebuild MCEB + v5 DIGI + TRUTH
 #                   -> /eos/user/i/idioniso/snd-numu-charm/data/digi_v5_2022_nu12_official
+#   pmu2022         Chunk 2022_down passing-muon raw sim (122x10k events), rebuild MCEB + v5 DIGI + TRUTH
+#                   -> /eos/user/i/idioniso/snd-numu-charm/data/digi_v5_2022_pmu
 #
 # Usage: make_dag.sh [--sample NAME] [-p 1-1000 | -p 1,5,7 | -a args_file] [-n NEVENTS]
 #                    [-o out.dag] [--force]
@@ -23,8 +25,10 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ARGS_FILE="${SCRIPT_DIR}/args_nu14_volTarget_1000.txt"
+ARGS_EXPLICIT=0
 PARTS=""
 NEVENTS=1000
+NEVENTS_EXPLICIT=0
 SAMPLE="nu14"
 DAG=""
 FORCE=0
@@ -33,8 +37,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         -s|--sample)     SAMPLE="$2"; shift 2 ;;
         -p|--partitions) PARTS="$2"; shift 2 ;;
-        -a|--args-file)  ARGS_FILE="$2"; shift 2 ;;
-        -n|--nevents)    NEVENTS="$2"; shift 2 ;;
+        -a|--args-file)  ARGS_FILE="$2"; ARGS_EXPLICIT=1; shift 2 ;;
+        -n|--nevents)    NEVENTS="$2"; NEVENTS_EXPLICIT=1; shift 2 ;;
         -o|--output)     DAG="$2"; shift 2 ;;
         --force)         FORCE=1; shift ;;
         *) echo "Unknown option $1" >&2; exit 1 ;;
@@ -50,6 +54,7 @@ STAGES=(
 )
 
 EOS_GENIE="/eos/experiment/sndlhc/MonteCarlo/Neutrinos/Genie/2mmRangeCut/sndlhc_15000fb-1_2022_down"
+EOS_PMU_2022="/eos/experiment/sndlhc/MonteCarlo/MuonBackground/muons_down/2mmRangecut/2022_pp"
 EOS_DATA="/eos/user/i/idioniso/snd-numu-charm/data"
 
 case "${SAMPLE}" in
@@ -67,8 +72,13 @@ case "${SAMPLE}" in
     nu12_official)
         SAMPLE_ENV="MC_YEAR=2022 DIGI_PROFILE=ti18 GENIE_PATTERN=${EOS_GENIE}/nu12/volume_volTarget/%s SIM_SOURCE_PATTERN=${EOS_GENIE}/nu12/volume_volTarget/%s OUT_PATTERN=${EOS_DATA}/digi_v5_2022_nu12_official/%s"
         ;;
+    pmu2022|pmu)
+        SAMPLE="pmu2022"
+        [ "${NEVENTS_EXPLICIT}" = "1" ] || NEVENTS=10000
+        SAMPLE_ENV="MC_YEAR=2022 DIGI_PROFILE=ti18 FILE_STEM=Ntuple-TGeant4 TRUTH_CONFIG=config/mctruth_pmu2022_config.yaml PMU_RAW=${EOS_PMU_2022}/sndLHC.Ntuple-TGeant4-160urad_100e6pp_FlukaEcut10.root PMU_GEO=${EOS_PMU_2022}/geofile_full.Ntuple-TGeant4.root CHUNK_EVENTS=${NEVENTS} OUT_PATTERN=${EOS_DATA}/digi_v5_2022_pmu/%s"
+        ;;
     *)
-        echo "Unknown sample '${SAMPLE}': nu14 | nu12 | nu14_official | nu12_official" >&2
+        echo "Unknown sample '${SAMPLE}': nu14 | nu12 | nu14_official | nu12_official | pmu2022" >&2
         exit 1
         ;;
 esac
@@ -79,6 +89,8 @@ if [ -n "${PARTS}" ]; then
     else
         LIST=$(echo "${PARTS}" | tr ',' '\n')
     fi
+elif [ "${SAMPLE}" = "pmu2022" ] && [ "${ARGS_EXPLICIT}" != "1" ]; then
+    LIST=$(seq 1 122)
 else
     LIST=$(grep -v '^\s*$' "${ARGS_FILE}")
 fi
@@ -96,6 +108,13 @@ ENV_VARS="FORCE=${FORCE} NEVENTS=${NEVENTS} ${SAMPLE_ENV}"
         for row in "${STAGES[@]}"; do
             read -r stage flavour memory disk <<< "${row}"
             [[ "${SAMPLE}" == *_official ]] && [ "${stage}" = "sim" ] && flavour="espresso"
+            if [ "${SAMPLE}" = "pmu2022" ]; then
+                case "${stage}" in
+                    sim)   flavour="espresso" ;;
+                    mceb)  flavour="longlunch"; memory="4GB" ;;
+                    truth) flavour="longlunch" ;;
+                esac
+            fi
             node="${stage^^}_${p}"
             echo "JOB ${node} ${SCRIPT_DIR}/stage.sub"
             echo "VARS ${node} sample=\"digi_v5_${SAMPLE}\" stage=\"${stage}\" partition=\"${p}\" flavour=\"${flavour}\" memory=\"${memory}\" disk=\"${disk}\" env_vars=\"${ENV_VARS}\""
@@ -107,9 +126,15 @@ ENV_VARS="FORCE=${FORCE} NEVENTS=${NEVENTS} ${SAMPLE_ENV}"
         echo
     done
     # throttle stages with heavy EOS I/O
-    echo "MAXJOBS mceb 300"
-    echo "MAXJOBS digi 300"
-    echo "MAXJOBS truth 300"
+    if [ "${SAMPLE}" = "pmu2022" ]; then
+        echo "MAXJOBS mceb 60"
+        echo "MAXJOBS digi 122"
+        echo "MAXJOBS truth 60"
+    else
+        echo "MAXJOBS mceb 300"
+        echo "MAXJOBS digi 300"
+        echo "MAXJOBS truth 300"
+    fi
 } > "${DAG}"
 
 echo "Wrote ${DAG}: $(grep -c '^JOB ' "${DAG}") nodes for $(echo ${LIST} | wc -w) partitions"

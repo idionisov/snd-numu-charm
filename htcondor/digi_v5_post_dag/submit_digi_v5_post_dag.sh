@@ -42,6 +42,10 @@ if [ "${DRY}" != "1" ] && [ ! -f "${REPO_ROOT}/build/lib/libneutrino_analysis.so
     (
         set +u
         source "${REPO_ROOT}/htcondor/dimuon_tracking/sndswEnv.sh"
+        export FAIRROOT_ROOT="${FAIRROOT_ROOT:-${CVMFS_SW}/FairRoot/v19.0.0-local1}"
+        export VMC_ROOT="${VMC_ROOT:-${CVMFS_SW}/VMC/v2-0-local1}"
+        export FMT_ROOT="${FMT_ROOT:-${CVMFS_SW}/fmt/7.1.0-local1}"
+        export FAIRLOGGER_ROOT="${FAIRLOGGER_ROOT:-${CVMFS_SW}/FairLogger/v1.9.0-local1}"
         cmake -S "${REPO_ROOT}" -B "${REPO_ROOT}/build"
         cmake --build "${REPO_ROOT}/build" --target neutrino_analysis -j4
     )

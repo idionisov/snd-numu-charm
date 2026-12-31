@@ -22,8 +22,10 @@ fi
 GEO="${EOS}/data/digi_v5_2022_nu14/1/geofile_full.Genie-TGeant4.root"
 STEM="sndLHC.Genie-TGeant4_MCEB_digCPP_2MuTrks_truth.root"
 
-source "${REPO_DIR}/htcondor/dimuon_tracking/sndswEnv.sh" >/dev/null 2>&1
-export PYTHONPATH="${REPO_DIR}:${PYTHONPATH}"
+set +u
+source "${REPO_DIR}/htcondor/dimuon_tracking/sndswEnv.sh" >/dev/null
+set -u
+export PYTHONPATH="${REPO_DIR}:${PYTHONPATH:-}"
 
 python3 -X faulthandler scripts/eda/extract_parquet.py \
     -i "${PRE_BASE}/nu14/essentials/*/${STEM}" \

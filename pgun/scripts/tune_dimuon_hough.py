@@ -258,47 +258,67 @@ class StandaloneHough:
 
         shifted_z = hit_collection[:, 0] - self.z_offset
         y_vals = hit_collection[:, 1]
+
+        # Restrict accumulator computation & 2D filtering strictly to the fiducial bounding box (+ filter padding)
+        if not hasattr(self, "_fp_cache") or self._fp_cache_sig != footprint_size:
+            if self.fiducial_mask is not None and np.any(self.fiducial_mask):
+                rs, cs = np.where(self.fiducial_mask)
+                pad = (int(np.ceil(self.truncate * self.sigma)) + 3) if self.smooth_full else 3
+                r0 = max(0, int(rs.min()) - pad)
+                r1 = min(self.n_yH, int(rs.max()) + 1 + pad)
+                c0 = max(0, int(cs.min()) - pad)
+                c1 = min(self.n_xH, int(cs.max()) + 1 + pad)
+            else:
+                r0, r1, c0, c1 = 0, self.n_yH, 0, self.n_xH
+            ny_sub = r1 - r0
+            nx_sub = c1 - c0
+            self._fp_cache_sig = footprint_size
+            self._fp_cache = (
+                r0, r1, c0, c1, ny_sub, nx_sub,
+                np.arange(nx_sub),
+                self.fiducial_mask[r0:r1, c0:c1] if self.fiducial_mask is not None else None,
+                np.ones((footprint_size, footprint_size), dtype=bool),
+            )
+        r0, r1, c0, c1, ny_sub, nx_sub, col_ar, mask_sub, footprint = self._fp_cache
+
         if self.h_format == 'normal':
-            hit_yH = shifted_z[:, None] * self.cos_thetas[None, :] + y_vals[:, None] * self.sin_thetas[None, :]
-            valid = (hit_yH >= self.yH_range[0]) & (hit_yH <= self.yH_range[1])
-            if not np.any(valid):
-                return []
-            idx_y = np.floor((hit_yH - self.yH_range[0]) / (self.yH_range[1] - self.yH_range[0]) * self.n_yH).astype(int)
-            idx_y = np.clip(idx_y, 0, self.n_yH - 1)
-            col_idx = np.broadcast_to(self.xH_i, hit_yH.shape)
-            lin_idx = idx_y[valid] * self.n_xH + col_idx[valid]
-            accumulator = np.bincount(lin_idx, minlength=self.n_yH * self.n_xH).reshape((self.n_yH, self.n_xH)).astype(np.float32)
+            hit_yH = shifted_z[:, None] * self.cos_thetas[None, c0:c1] + y_vals[:, None] * self.sin_thetas[None, c0:c1]
         elif self.h_format == 'linearSlopeIntercept':
-            hit_yH = y_vals[:, None] - shifted_z[:, None] * self.xH_bins[None, :]
-            valid = (hit_yH >= self.yH_range[0]) & (hit_yH <= self.yH_range[1])
-            if not np.any(valid):
-                return []
-            idx_y = np.floor((hit_yH - self.yH_range[0]) / (self.yH_range[1] - self.yH_range[0]) * self.n_yH).astype(int)
-            idx_y = np.clip(idx_y, 0, self.n_yH - 1)
-            col_idx = np.broadcast_to(self.xH_i, hit_yH.shape)
-            lin_idx = idx_y[valid] * self.n_xH + col_idx[valid]
-            accumulator = np.bincount(lin_idx, minlength=self.n_yH * self.n_xH).reshape((self.n_yH, self.n_xH)).astype(np.float32)
+            hit_yH = y_vals[:, None] - shifted_z[:, None] * self.xH_bins[None, c0:c1]
         else:
             raise ValueError(f"Unknown Hough format: {self.h_format}")
 
-        if self.fiducial_mask is not None:
-            accumulator[~self.fiducial_mask] = 0.0
+        valid = (hit_yH >= self.yH_range[0]) & (hit_yH <= self.yH_range[1])
+        if not np.any(valid):
+            return []
+        idx_y = np.floor((hit_yH - self.yH_range[0]) / (self.yH_range[1] - self.yH_range[0]) * self.n_yH).astype(int)
+        idx_y = np.clip(idx_y, 0, self.n_yH - 1)
+        in_box = valid & (idx_y >= r0) & (idx_y < r1)
+        if not np.any(in_box):
+            return []
+        col_idx = np.broadcast_to(col_ar, hit_yH.shape)
+        lin_idx = (idx_y[in_box] - r0) * nx_sub + col_idx[in_box]
+        accumulator = np.bincount(lin_idx, minlength=ny_sub * nx_sub).reshape((ny_sub, nx_sub)).astype(np.float32)
+
+        if mask_sub is not None:
+            accumulator[~mask_sub] = 0.0
 
         if self.smooth_full:
             accumulator = scipy.ndimage.gaussian_filter(accumulator, self.sigma, truncate=self.truncate)
-            if self.fiducial_mask is not None:
-                accumulator[~self.fiducial_mask] = 0.0
+            if mask_sub is not None:
+                accumulator[~mask_sub] = 0.0
 
         if np.amax(accumulator) < min_votes:
             return []
 
-        footprint = np.ones((footprint_size, footprint_size), dtype=bool)
         local_max = (accumulator == scipy.ndimage.maximum_filter(accumulator, footprint=footprint)) & (accumulator >= min_votes)
         peak_coords = np.argwhere(local_max)
 
         peaks = []
-        for r, c in peak_coords:
-            votes = float(accumulator[r, c])
+        for rr, cc in peak_coords:
+            r = int(rr) + r0
+            c = int(cc) + c0
+            votes = float(accumulator[rr, cc])
             found_yH = self.yH_bins[r]
             found_xH = self.xH_bins[c]
 
@@ -838,8 +858,8 @@ def evaluate_multi_tol_sample(
             if len(cands_y) < 2:
                 continue
 
-            # Simultaneous 8D candidate search
-            valid_8d = False
+            # Decoupled X and Y pair validation before checking delta_zCross
+            valid_zx = []
             for i in range(len(cands_x)):
                 p1_x, d1_x, ds1_x = cands_x[i]
                 for j in range(i + 1, len(cands_x)):
@@ -862,39 +882,37 @@ def evaluate_multi_tol_sample(
                     x2_ds3 = p2_x["slope"] * z_ds3 + p2_x["intercept"]
                     if abs(x1_ds3 - x2_ds3) > delta_zDS3_max:
                         continue
+                    valid_zx.append(z_cross_xz)
 
-                    for iy in range(len(cands_y)):
-                        p1_y, d1_y, ds1_y = cands_y[iy]
-                        for jy in range(iy + 1, len(cands_y)):
-                            p2_y, d2_y, ds2_y = cands_y[jy]
-                            d_angle_y = abs(p1_y["slope"] - p2_y["slope"])
-                            if not (min_opening_angle <= d_angle_y <= max_opening_angle):
-                                continue
-                            shared_y = d1_y & d2_y
-                            unq1_y = ds1_y - shared_y
-                            unq2_y = ds2_y - shared_y
-                            if len({(did % 10000) // 1000 for did in unq1_y}) < min_unique_planes or \
-                               len({(did % 10000) // 1000 for did in unq2_y}) < min_unique_planes:
-                                continue
+            if not valid_zx:
+                continue
 
-                            denom_y = p1_y["slope"] - p2_y["slope"]
-                            z_cross_yz = -(p1_y["intercept"] - p2_y["intercept"]) / denom_y if abs(denom_y) > 1e-6 else -999.0
-                            if not (zCross_min <= z_cross_yz <= zCross_max):
-                                continue
-                            y1_ds3 = p1_y["slope"] * z_ds3 + p1_y["intercept"]
-                            y2_ds3 = p2_y["slope"] * z_ds3 + p2_y["intercept"]
-                            if abs(y1_ds3 - y2_ds3) > delta_zDS3_max:
-                                continue
+            valid_8d = False
+            for iy in range(len(cands_y)):
+                p1_y, d1_y, ds1_y = cands_y[iy]
+                for jy in range(iy + 1, len(cands_y)):
+                    p2_y, d2_y, ds2_y = cands_y[jy]
+                    d_angle_y = abs(p1_y["slope"] - p2_y["slope"])
+                    if not (min_opening_angle <= d_angle_y <= max_opening_angle):
+                        continue
+                    shared_y = d1_y & d2_y
+                    unq1_y = ds1_y - shared_y
+                    unq2_y = ds2_y - shared_y
+                    if len({(did % 10000) // 1000 for did in unq1_y}) < min_unique_planes or \
+                       len({(did % 10000) // 1000 for did in unq2_y}) < min_unique_planes:
+                        continue
 
-                            delta_z_cross = abs(z_cross_xz - z_cross_yz)
-                            if delta_z_cross > delta_zCross_max:
-                                continue
+                    denom_y = p1_y["slope"] - p2_y["slope"]
+                    z_cross_yz = -(p1_y["intercept"] - p2_y["intercept"]) / denom_y if abs(denom_y) > 1e-6 else -999.0
+                    if not (zCross_min <= z_cross_yz <= zCross_max):
+                        continue
+                    y1_ds3 = p1_y["slope"] * z_ds3 + p1_y["intercept"]
+                    y2_ds3 = p2_y["slope"] * z_ds3 + p2_y["intercept"]
+                    if abs(y1_ds3 - y2_ds3) > delta_zDS3_max:
+                        continue
 
-                            valid_8d = True
-                            break
-                        if valid_8d:
-                            break
-                    if valid_8d:
+                    if any(abs(zx - z_cross_yz) <= delta_zCross_max for zx in valid_zx):
+                        valid_8d = True
                         break
                 if valid_8d:
                     break

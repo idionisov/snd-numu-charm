@@ -606,8 +606,12 @@ def main() -> None:
     summary = []
     if os.path.exists(test_csv):
         os.remove(test_csv)
+    test_cache: Dict[Tuple[Any, ...], Dict[str, Tuple[np.ndarray, np.ndarray]]] = {}
     for tag, params in picks:
-        rows = rows_from_counts(ev_test(params), sizes_test, norm_test, params,
+        sig = tuple((k, params[k]) for k in PARAM_COLS)
+        if sig not in test_cache:
+            test_cache[sig] = ev_test(params)
+        rows = rows_from_counts(test_cache[sig], sizes_test, norm_test, params,
                                 args.lumi, args.pmu_norm, exclude_indirect=args.exclude_indirect)
         append_csv(test_csv, rows, params, {"config": tag, "split": "test"})
         if tag == "xml_baseline":

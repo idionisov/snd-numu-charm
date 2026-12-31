@@ -74,6 +74,9 @@ export CONFIG_DIR="${USER_SNDSW_BUILD}/gconfig"
 export GALGCONF="${USER_SNDSW_BUILD}/shipgen/genie_config"
 
 export FAIRROOTPATH="${CVMFS_SW}/FairRoot/latest"
+export VMC_ROOT="${VMC_ROOT:-${CVMFS_SW}/VMC/v2-0-local1}"
+export FMT_ROOT="${FMT_ROOT:-${CVMFS_SW}/fmt/7.1.0-local1}"
+export FAIRLOGGER_ROOT="${FAIRLOGGER_ROOT:-${CVMFS_SW}/FairLogger/v1.9.0-local1}"
 export ROOTSYS="${CVMFS_SW}/ROOT/v6-36-04-alice1-local1"
 export ROOT_ROOT="${CVMFS_SW}/ROOT/v6-36-04-alice1-local1"
 export GEANT4_ROOT="${GEANT4_ROOT:-${CVMFS_SW}/GEANT4/v11.1.0-snd-local1}"
@@ -185,6 +188,7 @@ ${ROOT_INCLUDE_PATH+:$ROOT_INCLUDE_PATH}"
 
 # 5. Full Executable PATH
 export PATH="${USER_SNDSW_BUILD}/bin:\
+${CVMFS_SW}/CMake/v3.23.1-local1/bin:\
 ${CVMFS_SW}/ROOT/v6-36-04-alice1-local1/bin:\
 ${CVMFS_SW}/GENIE/v3.2.0-local1/bin:\
 ${CVMFS_SW}/FairRoot/v19.0.0-local1/bin:\

@@ -253,20 +253,25 @@ def build_estimator(model_name: str, params: Dict[str, Any], seed: int = 42, n_j
     elif model_name == "lightgbm":
         import lightgbm as lgb
         cfg = {
-            "n_estimators": 400,
-            "learning_rate": 0.04,
-            "num_leaves": 24,
-            "min_child_samples": 20,
-            "subsample": 0.85,
+            "n_estimators": 500,
+            "learning_rate": 0.025,
+            "max_depth": 3,
+            "num_leaves": 8,
+            "min_child_samples": 35,
+            "min_child_weight": 15.0,
+            "subsample": 0.75,
             "subsample_freq": 1,
-            "colsample_bytree": 0.85,
-            "reg_alpha": 0.1,
-            "reg_lambda": 2.0,
+            "colsample_bytree": 0.70,
+            "reg_alpha": 1.0,
+            "reg_lambda": 15.0,
+            "importance_type": "gain",
             "random_state": seed,
             "n_jobs": n_jobs,
             "verbose": -1,
         }
         cfg.update(params)
+        if int(cfg.get("max_depth", -1)) > 0:
+            cfg["num_leaves"] = min(int(cfg.get("num_leaves", 8)), 2 ** int(cfg["max_depth"]))
         return lgb.LGBMClassifier(**cfg)
     raise ValueError(f"Unsupported model: {model_name}")
 
@@ -274,25 +279,27 @@ def build_estimator(model_name: str, params: Dict[str, Any], seed: int = 42, n_j
 def sample_hyperparams(trial: optuna.Trial, model_name: str) -> Dict[str, Any]:
     if model_name == "xgboost":
         return {
-            "n_estimators": trial.suggest_int("n_estimators", 150, 900),
-            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.15, log=True),
-            "max_depth": trial.suggest_int("max_depth", 2, 7),
-            "min_child_weight": trial.suggest_float("min_child_weight", 1.0, 40.0, log=True),
-            "gamma": trial.suggest_float("gamma", 1e-4, 5.0, log=True),
-            "subsample": trial.suggest_float("subsample", 0.6, 1.0),
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
-            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 10.0, log=True),
-            "reg_lambda": trial.suggest_float("reg_lambda", 1e-2, 20.0, log=True),
+            "n_estimators": trial.suggest_int("n_estimators", 200, 750),
+            "learning_rate": trial.suggest_float("learning_rate", 0.015, 0.08, log=True),
+            "max_depth": trial.suggest_int("max_depth", 2, 5),
+            "min_child_weight": trial.suggest_float("min_child_weight", 1.5, 40.0, log=True),
+            "gamma": trial.suggest_float("gamma", 1e-3, 5.0, log=True),
+            "subsample": trial.suggest_float("subsample", 0.65, 0.95),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.55, 0.95),
+            "reg_alpha": trial.suggest_float("reg_alpha", 0.05, 10.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 0.5, 25.0, log=True),
         }
     return {
-        "n_estimators": trial.suggest_int("n_estimators", 150, 900),
-        "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.15, log=True),
-        "num_leaves": trial.suggest_int("num_leaves", 8, 63),
-        "min_child_samples": trial.suggest_int("min_child_samples", 5, 80),
-        "subsample": trial.suggest_float("subsample", 0.6, 1.0),
-        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
-        "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 10.0, log=True),
-        "reg_lambda": trial.suggest_float("reg_lambda", 1e-2, 20.0, log=True),
+        "n_estimators": trial.suggest_int("n_estimators", 250, 750),
+        "learning_rate": trial.suggest_float("learning_rate", 0.015, 0.06, log=True),
+        "max_depth": trial.suggest_int("max_depth", 2, 5),
+        "num_leaves": trial.suggest_int("num_leaves", 4, 24),
+        "min_child_samples": trial.suggest_int("min_child_samples", 15, 60),
+        "min_child_weight": trial.suggest_float("min_child_weight", 2.0, 35.0, log=True),
+        "subsample": trial.suggest_float("subsample", 0.65, 0.95),
+        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.55, 0.95),
+        "reg_alpha": trial.suggest_float("reg_alpha", 0.1, 10.0, log=True),
+        "reg_lambda": trial.suggest_float("reg_lambda", 1.0, 30.0, log=True),
     }
 
 
@@ -426,6 +433,7 @@ def evaluate_config(
     pmu_fold_preds = np.zeros((n_folds, len(df_pmu)), dtype=np.float64) if X_pmu is not None else None
     gain_accum = np.zeros(len(feat_cols), dtype=np.float64)
     best_params_list = []
+    fold_models = []
 
     for fold_idx, (tr_idx, te_idx) in enumerate(splitter.split(X_nat, y_nat, groups_nat)):
         X_tr, y_tr = X_nat.iloc[tr_idx].copy(), y_nat[tr_idx].copy()
@@ -483,6 +491,7 @@ def evaluate_config(
         best_params_list.append(best_hp)
         clf = build_estimator(model_name, best_hp, seed=100 + fold_idx, n_jobs=n_jobs)
         clf.fit(X_tr_aug, y_tr_aug, sample_weight=w_tr_aug)
+        fold_models.append(clf)
         oof_preds[te_idx] = clf.predict_proba(X_te)[:, 1]
         if hasattr(clf, "feature_importances_"):
             gain_accum += np.asarray(clf.feature_importances_, dtype=np.float64)
@@ -533,6 +542,8 @@ def evaluate_config(
         "df_nat": df_nat,
         "df_pmu": df_pmu,
         "feature_importance": imp,
+        "feature_names": feat_cols,
+        "fold_models": fold_models,
         "best_params_per_fold": best_params_list,
     }
 
@@ -613,7 +624,7 @@ def main():
     ap.add_argument("--n-folds", type=int, default=5)
     ap.add_argument("--n-inner-folds", type=int, default=4)
     ap.add_argument("--n-trials", type=int, default=25, help="Inner Optuna trials on top configuration (0 = default params only)")
-    ap.add_argument("--forced-sig-train-scale", type=float, default=1.0)
+    ap.add_argument("--forced-sig-train-scale", type=float, default=0.25)
     ap.add_argument("-j", "--jobs", type=int, default=4)
     args = ap.parse_args()
 
@@ -686,12 +697,22 @@ def main():
     if args.n_trials > 0:
         print(f"\n[*] Running nested Optuna ({args.n_trials} trials/fold) on winner: "
               f"{best_scan['model']} mode={best_scan['mode']} R={best_scan['radius_tag']} ...")
-        final_res = evaluate_config(
+        optuna_res = evaluate_config(
             df, df_pmu, radius_tag=best_scan["radius_tag"], mode=best_scan["mode"], model_name=best_scan["model"],
             n_folds=args.n_folds, n_inner_folds=args.n_inner_folds, n_trials=args.n_trials,
             lumi_fb=args.lumi, nu14_lumi_fb=args.nu14_lumi, nu12_lumi_fb=args.nu12_lumi,
             forced_sig_train_scale=args.forced_sig_train_scale, n_jobs=args.jobs,
         )
+        print(f"[optuna] AP={optuna_res['oof_ap']:.4f} Z_nu={optuna_res['z_nu']:.4f} Z_tot={optuna_res['z_tot']:.4f} "
+              f"(s={optuna_res['s_exp']:.3f}, b_nu={optuna_res['b_nu']:.3f}, b_pmu={optuna_res['b_pmu']:.3f}) @ T={optuna_res['best_threshold']:.2f}")
+        opt_score = optuna_res["z_tot"] + 0.1 * optuna_res["oof_ap"]
+        base_score = best_scan["z_tot"] + 0.1 * best_scan["oof_ap"]
+        if opt_score >= base_score:
+            final_res = optuna_res
+        else:
+            print(f"[final] Nested Optuna ({optuna_res['z_tot']:.4f}, AP={optuna_res['oof_ap']:.4f}) did not improve "
+                  f"over Stage-1 baseline ({best_scan['z_tot']:.4f}, AP={best_scan['oof_ap']:.4f}); keeping Stage-1 baseline.")
+            final_res = best_scan
         print(f"[final] AP={final_res['oof_ap']:.4f} Z_nu={final_res['z_nu']:.4f} Z_tot={final_res['z_tot']:.4f} "
               f"(s={final_res['s_exp']:.3f}, b_nu={final_res['b_nu']:.3f}, b_pmu={final_res['b_pmu']:.3f}) @ T={final_res['best_threshold']:.2f}")
 
@@ -721,6 +742,21 @@ def main():
 
     final_res["scan_df"].to_csv(out_dir / "threshold_scan.csv", index=False)
     final_res["feature_importance"].to_csv(out_dir / "feature_importance.csv", index=False)
+
+    import pickle
+    with open(out_dir / "fold_models.pkl", "wb") as pf:
+        pickle.dump({
+            "model": final_res["model"],
+            "mode": final_res["mode"],
+            "radius_tag": final_res["radius_tag"],
+            "feature_names": final_res["feature_names"],
+            "best_threshold": final_res["best_threshold"],
+            "oof_ap": final_res["oof_ap"],
+            "oof_auc": final_res["oof_auc"],
+            "z_nu": final_res["z_nu"],
+            "z_tot": final_res["z_tot"],
+            "fold_models": final_res["fold_models"],
+        }, pf)
 
     summary = {
         "best": {

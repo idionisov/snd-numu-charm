@@ -15,6 +15,7 @@ Generates pure signal events in `/eos/user/i/idioniso/snd-numu-charm/data/digi_v
    - Clean final outputs sit in `<OUT_BASE>/<part>/` (`sndLHC.Genie-TGeant4_MCEB_digCPP.root`, `geofile_full.Genie-TGeant4.root`, `ship.params.Genie-TGeant4.root`), while intermediate `_work/<part>/` files are removed after successful upload (`CLEAN_WORK=1`).
 
 ## Scaling on `lxplus`
+First make sure `build/lib/libneutrino_analysis.so` is built in a fresh clone (the `truth` stage requires it, and `submit_digi_v5_signals_dag.sh` will auto-build it if missing):
 ```bash
 cd /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/digi_v5_signals_dag
 ./submit_digi_v5_signals_dag.sh --dry-run

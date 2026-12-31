@@ -39,12 +39,32 @@ def load_trident_libraries(repo_root: Optional[str] = None):
         if os.path.exists(header_file):
             ROOT.gInterpreter.ProcessLine(f'#include "{header_file}"')
 
-    ROOT.gSystem.AddDynamicPath(build_lib)
+    lib_dirs = []
+    env_lib_dir = os.environ.get("TRIDENT_LIB_DIR", "").strip()
+    if env_lib_dir:
+        lib_dirs.append(env_lib_dir)
+    lib_dirs.append(build_lib)
 
+    loaded_neutrino = False
+    for d in lib_dirs:
+        ROOT.gSystem.AddDynamicPath(d)
     for lib_name in ["libneutrino_analysis.so", "libsnd_analysis_tools.so"]:
-        lib_path = os.path.join(build_lib, lib_name)
-        if os.path.exists(lib_path):
-            ROOT.gSystem.Load(lib_path)
+        for d in lib_dirs:
+            lib_path = os.path.join(d, lib_name)
+            if os.path.exists(lib_path):
+                ROOT.gSystem.Load(lib_path)
+                if lib_name == "libneutrino_analysis.so":
+                    loaded_neutrino = True
+                break
+
+    if not loaded_neutrino:
+        print(
+            f"[ERROR] libneutrino_analysis.so not found in {lib_dirs}. "
+            f"Build it first: cmake -S {repo_root} -B {repo_root}/build && "
+            f"cmake --build {repo_root}/build --target neutrino_analysis -j4",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 load_neutrino_libraries = load_trident_libraries

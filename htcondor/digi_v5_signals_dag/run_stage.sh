@@ -226,6 +226,10 @@ case "${STAGE}" in
         ;;
 
     truth)
+        if [ ! -f "${REPO_DIR}/build/lib/libneutrino_analysis.so" ]; then
+            echo "ERROR: ${REPO_DIR}/build/lib/libneutrino_analysis.so missing. Build it on lxplus with: source ${SCRIPT_DIR}/sndswEnv.sh && cmake -S ${REPO_DIR} -B ${REPO_DIR}/build && cmake --build ${REPO_DIR}/build --target neutrino_analysis -j4" >&2
+            exit 6
+        fi
         stage_in "${WORK_EOS}/sndLHC.Genie-TGeant4.root" "${WORK_DIR}/sndLHC.Genie-TGeant4.root"
         stage_in "${WORK_EOS}/sndLHC.Genie-TGeant4_MCEB_digCPP.root" "${WORK_DIR}/sndLHC.Genie-TGeant4_MCEB_digCPP.root"
         stage_in "${WORK_EOS}/geofile_full.Genie-TGeant4.root" "${WORK_DIR}/geofile_full.Genie-TGeant4.root"

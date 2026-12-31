@@ -51,4 +51,19 @@ if ! command -v condor_submit_dag >/dev/null 2>&1; then
     exit 1
 fi
 
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ ! -f "${REPO_ROOT}/build/lib/libneutrino_analysis.so" ]; then
+    echo "[INFO] Building missing ${REPO_ROOT}/build/lib/libneutrino_analysis.so before DAG submission..."
+    (
+        set +u
+        source "${SCRIPT_DIR}/sndswEnv.sh"
+        cmake -S "${REPO_ROOT}" -B "${REPO_ROOT}/build"
+        cmake --build "${REPO_ROOT}/build" --target neutrino_analysis -j4
+    )
+    if [ ! -f "${REPO_ROOT}/build/lib/libneutrino_analysis.so" ]; then
+        echo "ERROR: Failed to build ${REPO_ROOT}/build/lib/libneutrino_analysis.so" >&2
+        exit 1
+    fi
+fi
+
 condor_submit_dag -config dagman.config "${DAG_FILE}"

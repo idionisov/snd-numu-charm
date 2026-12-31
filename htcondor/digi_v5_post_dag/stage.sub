@@ -1,0 +1,29 @@
+# ==============================================================================
+# One stage (track | prefilter) of one partition in digi_v5_post_dag.
+# Do not condor_submit directly; use ./submit_digi_v5_post_dag.sh
+# ==============================================================================
+
+executable              = run_stage.sh
+arguments               = $(stage) $(partition)
+environment             = "REPO_DIR=$(repo_dir) DAG_DIR=$(dag_dir) $(env_vars)"
+
+output                  = out/$(sample)_$(stage)_part$(partition)_$(ClusterId).out
+error                   = err/$(sample)_$(stage)_part$(partition)_$(ClusterId).err
+log                     = log/$(sample).log
+
+getenv                  = False
+notification            = Never
+requirements            = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour             = "$(flavour)"
++AccountingGroup        = "group_u_SNDLHC.users"
+MY.JobRequiresAFS       = True
+
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+
+request_cpus            = 1
+request_memory          = $(memory)
+request_disk            = $(disk)
+
+queue

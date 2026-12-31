@@ -349,7 +349,8 @@ def run_reco_pairwise_event(
     params: Dict[str, Any],
     h_zy: Optional[StandaloneHough] = None,
     h_zx: Optional[StandaloneHough] = None,
-) -> List[Dict[str, float]]:
+    return_details: bool = False,
+):
     """Reconstruct pairs of tracks jointly using pre-filtered peak candidates within allowed opening angle."""
     min_planes_hit = 3
     tol = params["tolerance"]
@@ -374,7 +375,7 @@ def run_reco_pairwise_event(
 
     if num_planes_hit(system[triplet_h], det_id[triplet_h]) < min_planes_hit or \
        num_planes_hit(system[triplet_v], det_id[triplet_v]) < min_planes_hit:
-        return []
+        return ([], {}) if return_details else []
 
     zy_pts = np.column_stack([pos[2, triplet_h], pos[1, triplet_h]])
     zx_pts = np.column_stack([pos[2, triplet_v], pos[0, triplet_v]])
@@ -384,7 +385,7 @@ def run_reco_pairwise_event(
     peaks_y = h_zy.find_peaks(zy_pts, footprint_size=5, min_votes=0.5, max_peaks=15)
 
     if len(peaks_x) < 2 or len(peaks_y) < 2:
-        return []
+        return ([], {}) if return_details else []
 
     # 2. Form valid 2D pairs in XZ
     z_v = pos[2, vert]
@@ -422,7 +423,7 @@ def run_reco_pairwise_event(
         })
 
     if len(cands_x) < 2:
-        return []
+        return ([], {}) if return_details else []
 
     # 3. Extract candidate lines in YZ
     horiz = ~vert
@@ -461,7 +462,7 @@ def run_reco_pairwise_event(
         })
 
     if len(cands_y) < 2:
-        return []
+        return ([], {}) if return_details else []
 
     # 4. Simultaneous 8D candidate search
     candidates_8d = []
@@ -538,7 +539,7 @@ def run_reco_pairwise_event(
                     })
 
     if not candidates_8d:
-        return []
+        return ([], {}) if return_details else []
 
     candidates_8d.sort(key=lambda c: -c["score_8d"])
     best = candidates_8d[0]
@@ -561,7 +562,24 @@ def run_reco_pairwise_event(
         "n_hits_h": len(by2["hits"]),
         "n_hits_v": len(bx2["hits"]),
     }
-    return [track1, track2]
+    if not return_details:
+        return [track1, track2]
+
+    denom_x = bx1["peak"]["slope"] - bx2["peak"]["slope"]
+    zx = -(bx1["peak"]["intercept"] - bx2["peak"]["intercept"]) / denom_x if abs(denom_x) > 1e-6 else float("nan")
+    denom_y = by1["peak"]["slope"] - by2["peak"]["slope"]
+    zy = -(by1["peak"]["intercept"] - by2["peak"]["intercept"]) / denom_y if abs(denom_y) > 1e-6 else float("nan")
+    details = {
+        "z_cross_xz": zx,
+        "z_cross_yz": zy,
+        "delta_z_cross": abs(zx - zy) if (np.isfinite(zx) and np.isfinite(zy)) else float("nan"),
+        "score_8d": best["score_8d"],
+        "bx1": bx1,
+        "bx2": bx2,
+        "by1": by1,
+        "by2": by2,
+    }
+    return ([track1, track2], details)
 
 
 def run_reco_for_event(

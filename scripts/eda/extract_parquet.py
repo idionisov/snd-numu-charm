@@ -21,10 +21,14 @@ from __future__ import annotations
 import os
 import sys
 import glob
+import math
 import argparse
+import multiprocessing as mp
 import numpy as np
 import pandas as pd
 import ROOT
+ROOT.gROOT.SetBatch(True)
+ROOT.gErrorIgnoreLevel = ROOT.kError
 
 # Add project root to sys.path
 _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1157,25 +1161,216 @@ def resolve_file_list(pattern: str) -> list[str]:
     return [f for f in files if os.path.exists(f)]
 
 
-def extract_dataframe_to_pandas(df_node, category: str, is_signal: int, weight_col: str | None = None) -> pd.DataFrame:
-    """Extracts RDataFrame columns into a Pandas DataFrame."""
-    cols_to_pull = list(FEATURE_COLUMNS) + KEY_COLUMNS
-    if weight_col and weight_col in df_node.GetColumnNames():
-        cols_to_pull.append(weight_col)
+_WORKER_GEO = None
 
-    np_dict = df_node.AsNumpy(columns=cols_to_pull)
-    pdf = pd.DataFrame(np_dict)
-    pdf["category"] = category
-    pdf["is_signal"] = int(is_signal)
 
-    if weight_col and weight_col in pdf.columns:
-        pdf["mc_weight"] = pdf[weight_col].astype(float)
-        if weight_col != "mc_weight":
-            pdf.drop(columns=[weight_col], inplace=True)
+def _init_geo_and_helpers(geo_path: str | None, prox_time_window: float):
+    """Initialize geometry lookup tables and C++ extraction helpers in the current process."""
+    global _WORKER_GEO
+    ROOT.gROOT.SetBatch(True)
+    ROOT.gErrorIgnoreLevel = ROOT.kError
+    declare_cpp_extract_helpers()
+    declare_key_helpers()
+    if geo_path and os.path.exists(geo_path):
+        import SndlhcGeo
+        _WORKER_GEO = SndlhcGeo.GeoInterface(geo_path)
+        ROOT.EdaExtract.init_scifi_geometry()
+        n_ds_bars = ROOT.EdaExtract.init_ds_geometry()
+        ROOT.EdaExtract.init_time_params(prox_time_window)
+        return n_ds_bars
+    return 0
+
+
+def _filter_nonempty_root_files(files: list[str], tree_name: str = "cbmsim", require_mctruth: bool = True) -> list[str]:
+    """Keep only ROOT files with >0 entries in tree_name (prevents TChain::AddFile empty-tree issues)."""
+    valid = []
+    for fpath in files:
+        # Prefiltered empty ROOT files (~25 KB) have 0 entries; fast-verify any small/all files safely.
+        f = ROOT.TFile.Open(fpath, "READ")
+        if not f or f.IsZombie():
+            if f:
+                f.Close()
+            continue
+        t = f.Get(tree_name)
+        n_t = int(t.GetEntries()) if t else 0
+        ok = (n_t > 0)
+        if ok and require_mctruth:
+            tm = f.Get("mctruth")
+            ok = bool(tm and int(tm.GetEntries()) == n_t)
+        f.Close()
+        if ok:
+            valid.append(fpath)
+    return valid
+
+
+def _split_genie_df(pdf: pd.DataFrame, direct_col: str | None, indirect_col: str | None) -> pd.DataFrame:
+    """Split a single-pass GENIE DataFrame into signal / indirect_fake / genie_bkg without 3x file I/O."""
+    if len(pdf) == 0:
+        return pd.DataFrame(columns=list(pdf.columns) + ["category", "is_signal"])
+    if direct_col and direct_col in pdf.columns and indirect_col and indirect_col in pdf.columns:
+        d = pdf[direct_col].to_numpy(dtype=int) == 1
+        ind = (~d) & (pdf[indirect_col].to_numpy(dtype=int) == 1)
+        pdf["category"] = np.where(d, "signal", np.where(ind, "indirect_fake", "genie_bkg"))
+        pdf["is_signal"] = np.where(d, 1, 0).astype(int)
+        pdf.drop(columns=[direct_col, indirect_col], inplace=True)
     else:
-        pdf["mc_weight"] = 1.0
-
+        pdf["category"] = "genie_inclusive"
+        pdf["is_signal"] = 0
     return pdf
+
+
+def _extract_single_chunk(
+    files: list[str],
+    kind: str,
+    max_events: int | None = None,
+) -> pd.DataFrame:
+    """Single-process RDataFrame extraction on a chunk of files (no ROOT ImplicitMT)."""
+    if not files:
+        return pd.DataFrame()
+    is_data = (kind == "data")
+    tree_name = "cbmsim"
+    if is_data:
+        f0 = ROOT.TFile.Open(files[0], "READ")
+        tree_name = "rawConv" if (f0 and f0.Get("rawConv")) else "cbmsim"
+        if f0:
+            f0.Close()
+
+    valid_files = _filter_nonempty_root_files(files, tree_name=tree_name, require_mctruth=(not is_data))
+    if not valid_files:
+        return pd.DataFrame()
+
+    ch = ROOT.TChain(tree_name)
+    ch_mc = None if is_data else ROOT.TChain("mctruth")
+    for fpath in valid_files:
+        ch.Add(fpath)
+        if ch_mc is not None:
+            ch_mc.Add(fpath)
+    if ch_mc is not None:
+        ch.AddFriend(ch_mc)
+
+    dm = DataManager(source=ch)
+    df = dm.get_rdataframe()
+    if max_events:
+        df = df.Range(max_events)
+    df = define_keys(define_features(df))
+
+    try:
+        col_names = {str(c) for c in df.GetColumnNames()}
+        weight_col = "mctruth.mc_weight" if (not is_data and "mctruth.mc_weight" in col_names) else None
+        cols_to_pull = list(FEATURE_COLUMNS) + KEY_COLUMNS + ([weight_col] if weight_col else [])
+
+        if kind == "genie":
+            has_truth = "mctruth.is_direct_charm_decay" in col_names and "mctruth.is_indirect_charm_decay" in col_names
+            if has_truth:
+                cols_to_pull.extend(["mctruth.is_direct_charm_decay", "mctruth.is_indirect_charm_decay"])
+            pdf = pd.DataFrame(df.AsNumpy(columns=cols_to_pull))
+            if weight_col and weight_col in pdf.columns:
+                pdf["mc_weight"] = pdf[weight_col].astype(float)
+                pdf.drop(columns=[weight_col], inplace=True)
+            else:
+                pdf["mc_weight"] = 1.0
+            return _split_genie_df(
+                pdf,
+                "mctruth.is_direct_charm_decay" if has_truth else None,
+                "mctruth.is_indirect_charm_decay" if has_truth else None,
+            )
+
+        if kind == "forced_sig":
+            pdg_col = (
+                "mctruth.abs_charm_pdg" if "mctruth.abs_charm_pdg" in col_names
+                else ("mctruth.charm_pdg" if "mctruth.charm_pdg" in col_names else None)
+            )
+            if pdg_col:
+                cols_to_pull.append(pdg_col)
+            pdf = pd.DataFrame(df.AsNumpy(columns=cols_to_pull))
+            pdf["category"] = "forced_sig"
+            pdf["is_signal"] = 1
+            if weight_col and weight_col in pdf.columns:
+                w_arr = pdf[weight_col].astype(float)
+                pdf.drop(columns=[weight_col], inplace=True)
+            else:
+                w_arr = np.ones(len(pdf), dtype=float)
+            if pdg_col and pdg_col in pdf.columns:
+                pdgs = np.abs(pdf[pdg_col].to_numpy(dtype=int))
+                br = np.array([CHARM_MU_BR.get(int(p), 0.0) for p in pdgs], dtype=float)
+                w_arr = w_arr * br
+                pdf.drop(columns=[pdg_col], inplace=True)
+            pdf["mc_weight"] = w_arr
+            return pdf
+
+        # nu12_bkg, pmu2022, data
+        pdf = pd.DataFrame(df.AsNumpy(columns=cols_to_pull))
+        pdf["category"] = kind
+        pdf["is_signal"] = 0
+        if weight_col and weight_col in pdf.columns:
+            pdf["mc_weight"] = pdf[weight_col].astype(float)
+            pdf.drop(columns=[weight_col], inplace=True)
+        else:
+            pdf["mc_weight"] = 1.0
+        return pdf
+    finally:
+        del df, dm
+        if ch_mc is not None:
+            ch.RemoveFriend(ch_mc)
+            del ch_mc
+        del ch
+
+
+def _spawn_worker_init(geo_path: str | None, prox_time_window: float):
+    _init_geo_and_helpers(geo_path, prox_time_window)
+
+
+def _spawn_worker_run(task: tuple[list[str], str]) -> pd.DataFrame:
+    files, kind = task
+    return _extract_single_chunk(files, kind=kind, max_events=None)
+
+
+def _run_sample(
+    files: list[str],
+    kind: str,
+    pool: mp.pool.Pool | None,
+    workers: int,
+    max_events: int | None,
+    label: str,
+) -> list[pd.DataFrame]:
+    """Process one sample using single-threaded ROOT workers (process pool when multiple files)."""
+    if not files:
+        return []
+    print(f"\nProcessing {label}: found {len(files)} files.", flush=True)
+    if pool is None or max_events is not None or len(files) <= 1:
+        pdf = _extract_single_chunk(files, kind=kind, max_events=max_events)
+        if kind == "genie" and len(pdf):
+            for c, n in pdf["category"].value_counts().items():
+                print(f"  -> {n} {c} events", flush=True)
+        elif kind == "forced_sig":
+            wsum = pdf["mc_weight"].sum() if len(pdf) else 0.0
+            print(f"  -> {len(pdf)} forced_sig events (BR-weighted sum={wsum:.3f})", flush=True)
+        else:
+            print(f"  -> {len(pdf)} {kind} events", flush=True)
+        return [pdf] if len(pdf) else []
+
+    n_chunks = min(len(files), max(workers * 3, math.ceil(len(files) / 32)))
+    chunk_sz = max(1, math.ceil(len(files) / n_chunks))
+    tasks = [(files[i:i + chunk_sz], kind) for i in range(0, len(files), chunk_sz)]
+    out_dfs: list[pd.DataFrame] = []
+    for idx, df_part in enumerate(pool.imap_unordered(_spawn_worker_run, tasks), 1):
+        if len(df_part):
+            out_dfs.append(df_part)
+        if idx % max(1, len(tasks) // 4) == 0 or idx == len(tasks):
+            n_so_far = sum(len(d) for d in out_dfs)
+            print(f"  [{label}] {idx}/{len(tasks)} chunks done ({n_so_far} events)", flush=True)
+    if out_dfs:
+        merged = pd.concat(out_dfs, ignore_index=True)
+        if kind == "genie":
+            for c, n in merged["category"].value_counts().items():
+                print(f"  -> {n} {c} events", flush=True)
+        elif kind == "forced_sig":
+            print(f"  -> {len(merged)} forced_sig events (BR-weighted sum={merged['mc_weight'].sum():.3f})", flush=True)
+        else:
+            print(f"  -> {len(merged)} {kind} events", flush=True)
+        return [merged]
+    print(f"  -> 0 {kind} events", flush=True)
+    return []
 
 
 def main():
@@ -1203,21 +1398,15 @@ def main():
                         help="Track-proximity hits are split into in-time / out-of-time: "
                              "|ToF-corrected hit time - view track time| <= this [ns] (default 3)")
     parser.add_argument("-j", "--threads", type=int, default=4,
-                        help="Number of worker threads for RDataFrame")
+                        help="Number of worker processes for extraction (each runs single-threaded ROOT)")
     parser.add_argument("-n", "--max-events", type=int, default=None,
                         help="Maximum events to process per sample")
     args = parser.parse_args()
 
     if args.max_events:
         args.threads = 1
-    if args.threads > 1:
-        ROOT.EnableImplicitMT(args.threads)
-        print(f"Enabled ROOT ImplicitMT with {args.threads} threads.")
 
-    declare_cpp_extract_helpers()
-    declare_key_helpers()
-
-    # Initialize geometry
+    # Initialize geometry path
     geo_path = args.geo
     if not geo_path:
         for c in [
@@ -1229,179 +1418,50 @@ def main():
                 geo_path = c
                 break
 
-    if geo_path and os.path.exists(geo_path):
-        import SndlhcGeo
-        print(f"Initializing geometry from: {geo_path}")
-        _geo_interface = SndlhcGeo.GeoInterface(geo_path)
-        ROOT.EdaExtract.init_scifi_geometry()
-        print("Initialized SciFi channel geometry lookup table.")
-        n_ds_bars = ROOT.EdaExtract.init_ds_geometry()
-        print(f"Initialized DS bar geometry lookup table ({n_ds_bars} bars).")
-        ROOT.EdaExtract.init_time_params(args.prox_time_window)
-        cfg = ROOT.EdaExtract.timeCfg()
-        print(f"Proximity-hit timing: window +/-{cfg.window} ns, DS light speed {cfg.v_ds:.2f} cm/ns, "
-              f"SciFi light speed {cfg.v_sf:.2f} cm/ns")
-        if n_ds_bars == 0:
-            print("Warning: no DS bar positions found; DS track window features will be 0.")
-    else:
-        print("Warning: Geometry file not found. SciFi track isolation window calculations will default to 0.")
-
-    dfs_to_concat = []
-
-    # 1. Process GENIE
     genie_files = resolve_file_list(args.input_genie)
     if not genie_files:
         raise FileNotFoundError(f"No files matched GENIE pattern: {args.input_genie}")
-    print(f"\nProcessing GENIE: found {len(genie_files)} files.")
+    nu12_files = resolve_file_list(args.input_nu12) if args.input_nu12 else []
+    fs_files = resolve_file_list(args.input_forced_sig) if args.input_forced_sig else []
+    pmu_files = resolve_file_list(args.input_pmu) if args.input_pmu else []
+    data_files = resolve_file_list(args.input_data) if args.input_data else []
 
-    ch_genie = ROOT.TChain("cbmsim")
-    ch_mc = ROOT.TChain("mctruth")
-    for f in genie_files:
-        ch_genie.Add(f)
-        ch_mc.Add(f)
-    ch_genie.AddFriend(ch_mc)
+    total_files = len(genie_files) + len(nu12_files) + len(fs_files) + len(pmu_files) + len(data_files)
+    use_pool = (args.threads > 1 and args.max_events is None and total_files > 2)
 
-    dm_genie = DataManager(source=ch_genie)
-    df_genie = dm_genie.get_rdataframe()
-    if args.max_events:
-        df_genie = df_genie.Range(args.max_events)
-    df_genie = define_keys(define_features(df_genie))
-
-    has_truth = "mctruth.is_direct_charm_decay" in df_genie.GetColumnNames()
-    weight_col = "mctruth.mc_weight" if "mctruth.mc_weight" in df_genie.GetColumnNames() else None
-
-    if has_truth:
-        df_sig = df_genie.Filter("mctruth.is_direct_charm_decay == 1", "GENIE Signal")
-        df_ind = df_genie.Filter("mctruth.is_direct_charm_decay == 0 && mctruth.is_indirect_charm_decay == 1", "GENIE Indirect Fake")
-        df_bkg = df_genie.Filter("mctruth.is_direct_charm_decay == 0 && mctruth.is_indirect_charm_decay == 0", "GENIE Background")
-
-        print("Extracting GENIE Direct Signal...")
-        pdf_sig = extract_dataframe_to_pandas(df_sig, "signal", is_signal=1, weight_col=weight_col)
-        print(f"  -> {len(pdf_sig)} signal events")
-        dfs_to_concat.append(pdf_sig)
-
-        print("Extracting GENIE Indirect Fake...")
-        pdf_ind = extract_dataframe_to_pandas(df_ind, "indirect_fake", is_signal=0, weight_col=weight_col)
-        print(f"  -> {len(pdf_ind)} indirect fake events")
-        dfs_to_concat.append(pdf_ind)
-
-        print("Extracting GENIE Other Background...")
-        pdf_bkg = extract_dataframe_to_pandas(df_bkg, "genie_bkg", is_signal=0, weight_col=weight_col)
-        print(f"  -> {len(pdf_bkg)} background events")
-        dfs_to_concat.append(pdf_bkg)
+    dfs_to_concat: list[pd.DataFrame] = []
+    if use_pool:
+        print(f"Extracting across {args.threads} isolated single-threaded ROOT workers (no ImplicitMT).")
+        if geo_path and os.path.exists(geo_path):
+            print(f"Geometry: {geo_path}")
+        else:
+            print("Warning: Geometry file not found. SciFi track isolation window calculations will default to 0.")
+        ctx = mp.get_context("spawn")
+        with ctx.Pool(processes=args.threads, initializer=_spawn_worker_init, initargs=(geo_path, args.prox_time_window)) as pool:
+            dfs_to_concat.extend(_run_sample(genie_files, "genie", pool, args.threads, None, "GENIE (nu14)"))
+            if nu12_files:
+                dfs_to_concat.extend(_run_sample(nu12_files, "nu12_bkg", pool, args.threads, None, "nu12 (nu_e background)"))
+            if fs_files:
+                dfs_to_concat.extend(_run_sample(fs_files, "forced_sig", pool, args.threads, None, "forced_sig"))
+            if pmu_files:
+                dfs_to_concat.extend(_run_sample(pmu_files, "pmu2022", pool, args.threads, None, "PMU2022"))
+            if data_files:
+                dfs_to_concat.extend(_run_sample(data_files, "data", pool, args.threads, None, "Collision Data"))
     else:
-        print("Extracting GENIE Inclusive...")
-        pdf_inc = extract_dataframe_to_pandas(df_genie, "genie_inclusive", is_signal=0, weight_col=weight_col)
-        dfs_to_concat.append(pdf_inc)
-
-    # 1b. Process nu_e GENIE background (ALL events strictly background: is_signal=0)
-    if args.input_nu12:
-        nu12_files = resolve_file_list(args.input_nu12)
+        n_ds_bars = _init_geo_and_helpers(geo_path, args.prox_time_window)
+        if geo_path and os.path.exists(geo_path):
+            print(f"Initialized geometry ({n_ds_bars} DS bars) from: {geo_path}")
+        else:
+            print("Warning: Geometry file not found. SciFi track isolation window calculations will default to 0.")
+        dfs_to_concat.extend(_run_sample(genie_files, "genie", None, 1, args.max_events, "GENIE (nu14)"))
         if nu12_files:
-            print(f"\nProcessing nu12 (nu_e background): found {len(nu12_files)} files.")
-            ch_nu12 = ROOT.TChain("cbmsim")
-            ch_nu12_mc = ROOT.TChain("mctruth")
-            for f in nu12_files:
-                ch_nu12.Add(f)
-                ch_nu12_mc.Add(f)
-            ch_nu12.AddFriend(ch_nu12_mc)
-
-            dm_nu12 = DataManager(source=ch_nu12)
-            df_nu12 = dm_nu12.get_rdataframe()
-            if args.max_events:
-                df_nu12 = df_nu12.Range(args.max_events)
-            df_nu12 = define_keys(define_features(df_nu12))
-            nu12_weight_col = "mctruth.mc_weight" if "mctruth.mc_weight" in df_nu12.GetColumnNames() else None
-            pdf_nu12 = extract_dataframe_to_pandas(df_nu12, "nu12_bkg", is_signal=0, weight_col=nu12_weight_col)
-            print(f"  -> {len(pdf_nu12)} nu12_bkg events")
-            dfs_to_concat.append(pdf_nu12)
-
-    # 1c. Process forced charm-dimuon signal sample (train-only augmentation in CV; BR weight preserved in mc_weight)
-    if args.input_forced_sig:
-        fs_files = resolve_file_list(args.input_forced_sig)
+            dfs_to_concat.extend(_run_sample(nu12_files, "nu12_bkg", None, 1, args.max_events, "nu12 (nu_e background)"))
         if fs_files:
-            print(f"\nProcessing forced_sig: found {len(fs_files)} files.")
-            ch_fs = ROOT.TChain("cbmsim")
-            ch_fs_mc = ROOT.TChain("mctruth")
-            for f in fs_files:
-                ch_fs.Add(f)
-                ch_fs_mc.Add(f)
-            ch_fs.AddFriend(ch_fs_mc)
-
-            dm_fs = DataManager(source=ch_fs)
-            df_fs = dm_fs.get_rdataframe()
-            if args.max_events:
-                df_fs = df_fs.Range(args.max_events)
-            df_fs = define_keys(define_features(df_fs))
-            fs_cols = [str(c) for c in df_fs.GetColumnNames()]
-            fs_weight_col = "mctruth.mc_weight" if "mctruth.mc_weight" in fs_cols else None
-            pdg_col = "mctruth.abs_charm_pdg" if "mctruth.abs_charm_pdg" in fs_cols else ("mctruth.charm_pdg" if "mctruth.charm_pdg" in fs_cols else None)
-            extra_cols = [pdg_col] if pdg_col else []
-            cols_to_pull = list(FEATURE_COLUMNS) + KEY_COLUMNS + ([fs_weight_col] if fs_weight_col else []) + extra_cols
-            np_dict = df_fs.AsNumpy(columns=cols_to_pull)
-            pdf_fs = pd.DataFrame(np_dict)
-            pdf_fs["category"] = "forced_sig"
-            pdf_fs["is_signal"] = 1
-            if fs_weight_col and fs_weight_col in pdf_fs.columns:
-                w_arr = pdf_fs[fs_weight_col].astype(float)
-                pdf_fs.drop(columns=[fs_weight_col], inplace=True)
-            else:
-                w_arr = np.ones(len(pdf_fs), dtype=float)
-            if pdg_col and pdg_col in pdf_fs.columns:
-                pdgs = np.abs(pdf_fs[pdg_col].to_numpy(dtype=int))
-                br = np.array([CHARM_MU_BR.get(int(p), 0.0) for p in pdgs], dtype=float)
-                w_arr = w_arr * br
-                pdf_fs.drop(columns=[pdg_col], inplace=True)
-            pdf_fs["mc_weight"] = w_arr
-            print(f"  -> {len(pdf_fs)} forced_sig events (BR-weighted sum={pdf_fs['mc_weight'].sum():.3f})")
-            dfs_to_concat.append(pdf_fs)
-
-    # 2. Process PMU (Optional)
-    if args.input_pmu:
-        pmu_files = resolve_file_list(args.input_pmu)
+            dfs_to_concat.extend(_run_sample(fs_files, "forced_sig", None, 1, args.max_events, "forced_sig"))
         if pmu_files:
-            print(f"\nProcessing PMU2022: found {len(pmu_files)} files.")
-            ch_pmu = ROOT.TChain("cbmsim")
-            ch_pmu_mc = ROOT.TChain("mctruth")
-            for f in pmu_files:
-                ch_pmu.Add(f)
-                ch_pmu_mc.Add(f)
-            ch_pmu.AddFriend(ch_pmu_mc)
-
-            dm_pmu = DataManager(source=ch_pmu)
-            df_pmu = dm_pmu.get_rdataframe()
-            if args.max_events:
-                df_pmu = df_pmu.Range(args.max_events)
-            df_pmu = define_keys(define_features(df_pmu))
-
-            pmu_weight_col = "mctruth.mc_weight" if "mctruth.mc_weight" in df_pmu.GetColumnNames() else None
-            pdf_pmu = extract_dataframe_to_pandas(df_pmu, "pmu2022", is_signal=0, weight_col=pmu_weight_col)
-            print(f"  -> {len(pdf_pmu)} pmu2022 events")
-            dfs_to_concat.append(pdf_pmu)
-
-    # 3. Process Collision Data (Optional)
-    if args.input_data:
-        data_files = resolve_file_list(args.input_data)
+            dfs_to_concat.extend(_run_sample(pmu_files, "pmu2022", None, 1, args.max_events, "PMU2022"))
         if data_files:
-            print(f"\nProcessing Collision Data: found {len(data_files)} files.")
-            first_f = ROOT.TFile.Open(data_files[0])
-            tree_name = "rawConv" if (first_f and first_f.Get("rawConv")) else "cbmsim"
-            if first_f:
-                first_f.Close()
-
-            ch_data = ROOT.TChain(tree_name)
-            for f in data_files:
-                ch_data.Add(f)
-
-            dm_data = DataManager(source=ch_data)
-            df_data = dm_data.get_rdataframe()
-            if args.max_events:
-                df_data = df_data.Range(args.max_events)
-            df_data = define_keys(define_features(df_data))
-
-            pdf_data = extract_dataframe_to_pandas(df_data, "data", is_signal=0, weight_col=None)
-            print(f"  -> {len(pdf_data)} collision data events")
-            dfs_to_concat.append(pdf_data)
+            dfs_to_concat.extend(_run_sample(data_files, "data", None, 1, args.max_events, "Collision Data"))
 
     if not dfs_to_concat:
         print("No events extracted. Exiting.")

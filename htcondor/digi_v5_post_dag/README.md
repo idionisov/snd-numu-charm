@@ -20,6 +20,6 @@ cd /afs/cern.ch/work/i/idioniso/snd-numu-charm/htcondor/digi_v5_post_dag
 # Or test a separate Pareto TrackingParams XML under an isolated tag:
 ./submit_digi_v5_post_dag.sh --tag trial162 --par ../../config/TrackingParams_mid_balanced_trial162.xml
 
-# 3. After DAG completion, extract Parquet and run XGBoost + SciFi-radius tuning:
-./extract_and_train_digi_v5.sh default xgboost
+# 3. After DAG completion, extract Parquet and run LightGBM (or xgboost / both) + SciFi-radius tuning:
+./extract_and_train_digi_v5.sh default lightgbm
 ```

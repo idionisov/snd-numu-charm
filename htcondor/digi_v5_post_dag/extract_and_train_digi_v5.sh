@@ -6,7 +6,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${REPO_DIR}"
 
 TAG="${1:-default}"
-MODEL="${2:-xgboost}"
+MODEL="${2:-lightgbm}"
 EOS="/eos/user/i/idioniso/snd-numu-charm"
 
 if [ "${TAG}" = "default" ]; then
@@ -27,13 +27,17 @@ source "${REPO_DIR}/htcondor/dimuon_tracking/sndswEnv.sh" >/dev/null
 set -u
 export PYTHONPATH="${REPO_DIR}:${PYTHONPATH:-}"
 
-python3 -X faulthandler scripts/eda/extract_parquet.py \
-    -i "${PRE_BASE}/nu14/essentials/*/${STEM}" \
-    --input-nu12 "${PRE_BASE}/nu12/essentials/*/${STEM}" \
-    --input-forced-sig "${PRE_BASE}/signals/essentials/*/${STEM}" \
-    -g "${GEO}" \
-    -o "${OUT_PQ}" \
-    -j 8
+if [ "${FORCE:-0}" != "1" ] && [ -s "${OUT_PQ}" ]; then
+    echo " ~ [SKIP] Parquet already exists: ${OUT_PQ} (set FORCE=1 to re-extract)"
+else
+    python3 -X faulthandler scripts/eda/extract_parquet.py \
+        -i "${PRE_BASE}/nu14/essentials/*/${STEM}" \
+        --input-nu12 "${PRE_BASE}/nu12/essentials/*/${STEM}" \
+        --input-forced-sig "${PRE_BASE}/signals/essentials/*/${STEM}" \
+        -g "${GEO}" \
+        -o "${OUT_PQ}" \
+        -j 8
+fi
 
 python3 -X faulthandler scripts/eda/train_bdt_joint.py \
     -i "${OUT_PQ}" \

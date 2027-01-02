@@ -75,7 +75,7 @@ case "${SAMPLE}" in
     pmu2022|pmu)
         SAMPLE="pmu2022"
         [ "${NEVENTS_EXPLICIT}" = "1" ] || NEVENTS=10000
-        SAMPLE_ENV="MC_YEAR=2022 DIGI_PROFILE=ti18 FILE_STEM=Ntuple-TGeant4 TRUTH_CONFIG=config/mctruth_pmu2022_config.yaml PMU_RAW=${EOS_PMU_2022}/sndLHC.Ntuple-TGeant4-160urad_100e6pp_FlukaEcut10.root PMU_GEO=${EOS_PMU_2022}/geofile_full.Ntuple-TGeant4.root CHUNK_EVENTS=${NEVENTS} OUT_PATTERN=${EOS_DATA}/digi_v5_2022_pmu/%s"
+        SAMPLE_ENV="MC_YEAR=2022 DIGI_PROFILE=ti18 FILE_STEM=Ntuple-TGeant4 TRUTH_CONFIG=config/mctruth_pmu2022_config.yaml PMU_RAW=${EOS_PMU_2022}/sndLHC.Ntuple-TGeant4-160urad_100e6pp_FlukaEcut10.root PMU_GEO=${EOS_PMU_2022}/geofile_full.Ntuple-TGeant4.root CHUNK_EVENTS=${NEVENTS} PMU_CHUNKS_DIR=${EOS_DATA}/digi_v5_2022_pmu/_chunks PMU_CHUNK_PATTERN=${EOS_DATA}/digi_v5_2022_pmu/_chunks/chunk_%s.root OUT_PATTERN=${EOS_DATA}/digi_v5_2022_pmu/%s"
         ;;
     *)
         echo "Unknown sample '${SAMPLE}': nu14 | nu12 | nu14_official | nu12_official | pmu2022" >&2
@@ -103,6 +103,13 @@ ENV_VARS="FORCE=${FORCE} NEVENTS=${NEVENTS} ${SAMPLE_ENV}"
     echo "# partitions: $(echo ${LIST} | wc -w), events/partition (max): ${NEVENTS}, FORCE=${FORCE}"
     echo "CONFIG ${SCRIPT_DIR}/dagman.config"
     echo
+    if [ "${SAMPLE}" = "pmu2022" ]; then
+        SPLIT_MAX_PARTS=$(echo "${LIST}" | awk 'NF && $1 ~ /^[0-9]+$/ {if ($1 > m) m = $1} END {print m+0}')
+        echo "JOB SPLIT_ALL ${SCRIPT_DIR}/stage.sub"
+        echo "VARS SPLIT_ALL sample=\"digi_v5_${SAMPLE}\" stage=\"split\" partition=\"all\" flavour=\"workday\" memory=\"4GB\" disk=\"8GB\" env_vars=\"SPLIT_MAX_PARTS=${SPLIT_MAX_PARTS} ${ENV_VARS}\""
+        echo "RETRY SPLIT_ALL 1"
+        echo
+    fi
     for p in ${LIST}; do
         prev=""
         for row in "${STAGES[@]}"; do
@@ -111,8 +118,8 @@ ENV_VARS="FORCE=${FORCE} NEVENTS=${NEVENTS} ${SAMPLE_ENV}"
             if [ "${SAMPLE}" = "pmu2022" ]; then
                 case "${stage}" in
                     sim)   flavour="espresso" ;;
-                    mceb)  flavour="longlunch"; memory="4GB"; disk="6GB" ;;
-                    truth) flavour="longlunch"; disk="6GB" ;;
+                    mceb)  flavour="espresso"; memory="3GB"; disk="3GB" ;;
+                    truth) flavour="espresso"; memory="3GB"; disk="3GB" ;;
                 esac
             fi
             node="${stage^^}_${p}"
@@ -121,6 +128,7 @@ ENV_VARS="FORCE=${FORCE} NEVENTS=${NEVENTS} ${SAMPLE_ENV}"
             echo "RETRY ${node} 2"
             echo "CATEGORY ${node} ${stage}"
             [ -n "${prev}" ] && echo "PARENT ${prev} CHILD ${node}"
+            [ "${SAMPLE}" = "pmu2022" ] && [ "${stage}" = "mceb" ] && echo "PARENT SPLIT_ALL CHILD ${node}"
             prev="${node}"
         done
         echo

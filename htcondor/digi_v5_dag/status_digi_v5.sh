@@ -62,6 +62,14 @@ EOF
         fi
     done
     echo "${s}: ${OUT}"
+    if [ "${s}" = "pmu2022" ]; then
+        if command -v eos >/dev/null 2>&1; then
+            n_chunks=$(EOS_MGM_URL=root://eosuser.cern.ch eos find -f --name "chunk_.*" "$OUT/_chunks" 2>/dev/null | wc -l)
+        else
+            n_chunks=$(find "$OUT/_chunks" -maxdepth 1 -name "chunk_*.root" 2>/dev/null | wc -l)
+        fi
+        printf "  %-6s %5s / %s\n" "chunks" "${n_chunks:-0}" "${total}"
+    fi
     for st in sim mceb digi; do
         printf "  %-6s %5s / %s\n" "${st}" "${n[$st]:-0}" "${total}"
     done

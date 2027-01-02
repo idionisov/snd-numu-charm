@@ -196,6 +196,33 @@ EOF
 
 # ------------------------------------------------------------------ stages
 case "${STAGE}" in
+split)
+    [ -n "${PMU_RAW:-}" ] && [ -n "${PMU_CHUNKS_DIR:-}" ] || { echo "ERROR: PMU_RAW and PMU_CHUNKS_DIR required for split" >&2; exit 2; }
+    CHECK_PART="${SPLIT_MAX_PARTS:-122}"
+    if [ "${FORCE:-0}" != "1" ] \
+        && { [ "$(eos_size "${PMU_CHUNKS_DIR}/chunk_1.root")" -gt 0 ] 2>/dev/null || [ -s "${PMU_CHUNKS_DIR}/chunk_1.root" ]; } \
+        && { [ "$(eos_size "${PMU_CHUNKS_DIR}/chunk_${CHECK_PART}.root")" -gt 0 ] 2>/dev/null || [ -s "${PMU_CHUNKS_DIR}/chunk_${CHECK_PART}.root" ]; }; then
+        echo " ~ [SKIP] ${PMU_CHUNKS_DIR}/chunk_1..${CHECK_PART}.root exist (FORCE=1 to rerun)"
+        exit 0
+    fi
+    fetch "${PMU_RAW}" "${WORK}/raw_pmu.root"
+    SPLIT_ARGS=(
+        -i "${WORK}/raw_pmu.root"
+        -o "${WORK}/chunks"
+        --chunk-size "${CHUNK_EVENTS:-10000}"
+        --upload-eos-dir "${PMU_CHUNKS_DIR}"
+        --xrdcp "${XRDCP}"
+        --xrdfs "${XRDFS}"
+    )
+    [ -n "${SPLIT_MAX_PARTS:-}" ] && SPLIT_ARGS+=(--max-parts "${SPLIT_MAX_PARTS}")
+    [ "${FORCE:-0}" = "1" ] && SPLIT_ARGS+=(--force)
+    python3 -X faulthandler "${REPO_DIR}/scripts/split_pmu_chunks.py" "${SPLIT_ARGS[@]}"
+    [ "$(eos_size "${PMU_CHUNKS_DIR}/chunk_${CHECK_PART}.root")" -gt 0 ] 2>/dev/null || [ -s "${PMU_CHUNKS_DIR}/chunk_${CHECK_PART}.root" ] || {
+        echo "ERROR: chunk_${CHECK_PART}.root missing after split" >&2
+        exit 7
+    }
+    ;;
+
 sim)
     done_already "${OUT_DIR}/${SIM}"
     if [ -n "${PMU_RAW:-}" ]; then
@@ -245,7 +272,13 @@ sim)
 mceb)
     done_already "${OUT_DIR}/${MCEB}"
     fetch "${PMU_GEO:-${OUT_DIR}/${GEO}}" "${WORK}/${GEO}"
-    if [ -n "${CHUNK_EVENTS:-}" ]; then
+    if [ -n "${PMU_CHUNK_PATTERN:-}" ]; then
+        CHUNK_SRC="$(printf "${PMU_CHUNK_PATTERN}" "${PARTITION}")"
+        fetch "${CHUNK_SRC}" "${WORK}/chunk.root"
+        MCEB_IN="${WORK}/chunk.root"
+        MCEB_RANGE=()
+        echo " ~ chunk ${PARTITION}: local ${CHUNK_SRC}"
+    elif [ -n "${CHUNK_EVENTS:-}" ]; then
         SIM_SRC="${PMU_RAW:-${OUT_DIR}/${SIM}}"
         [ -L "${SIM_SRC}" ] && SIM_SRC="$(readlink -f "${SIM_SRC}" 2>/dev/null || echo "${SIM_SRC}")"
         START_EVT=$(( (PARTITION - 1) * CHUNK_EVENTS ))
@@ -291,7 +324,12 @@ truth)
         fi
     fi
     fetch "${OUT_DIR}/${DIG}"
-    if [ -n "${CHUNK_EVENTS:-}" ]; then
+    if [ -n "${PMU_CHUNK_PATTERN:-}" ]; then
+        CHUNK_SRC="$(printf "${PMU_CHUNK_PATTERN}" "${PARTITION}")"
+        fetch "${CHUNK_SRC}" "${WORK}/chunk.root"
+        TRUTH_IN="${WORK}/chunk.root"
+        TRUTH_RANGE=()
+    elif [ -n "${CHUNK_EVENTS:-}" ]; then
         SIM_SRC="${PMU_RAW:-${OUT_DIR}/${SIM}}"
         [ -L "${SIM_SRC}" ] && SIM_SRC="$(readlink -f "${SIM_SRC}" 2>/dev/null || echo "${SIM_SRC}")"
         START_EVT=$(( (PARTITION - 1) * CHUNK_EVENTS ))

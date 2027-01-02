@@ -58,7 +58,7 @@ case "${SAMPLE}" in
         DEFAULT_ARGS="${SCRIPT_DIR}/args_pmu2022_122.txt"
         [ -f "${DEFAULT_ARGS}" ] || seq 1 122 > "${DEFAULT_ARGS}"
         IN_PATTERN="${EOS}/data/digi_v5_2022_pmu/%s"
-        EXTRA_ENV="FILE_STEM=Ntuple-TGeant4 SAMPLE_TYPE=passing_muon PMU_SCALING=68.6 SAVE_CUTFLOW=1"
+        EXTRA_ENV="FILE_STEM=Ntuple-TGeant4 PMU_GEO=/eos/experiment/sndlhc/MonteCarlo/MuonBackground/muons_down/2mmRangecut/2022_pp/geofile_full.Ntuple-TGeant4.root SAMPLE_TYPE=passing_muon PMU_SCALING=68.6 SAVE_CUTFLOW=1"
         ;;
     *)
         echo "Unknown sample '${SAMPLE}' (nu14 | nu12 | signals | pmu2022)" >&2

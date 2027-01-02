@@ -85,7 +85,7 @@ done_already() {
 
 fetch() {
     local src="$1"
-    local dst="${WORK}/$(basename "$1")"
+    local dst="${2:-${WORK}/$(basename "$1")}"
     if [ -L "${src}" ]; then
         src="$(readlink -f "${src}" 2>/dev/null || echo "${src}")"
     fi
@@ -130,7 +130,7 @@ case "${STAGE}" in
 track)
     done_already "${TRK_OUT_DIR}/${TRK}"
     fetch "${IN_DIR}/${DIG}"
-    fetch "${IN_DIR}/${GEO}"
+    fetch "${PMU_GEO:-${IN_DIR}/${GEO}}" "${WORK}/${GEO}"
     set +e
     python3 -X faulthandler "${REPO_DIR}/scripts/run_dimuon_reco.py" \
         -i "${WORK}/${DIG}" \
@@ -165,7 +165,7 @@ EOF
 prefilter)
     done_already "${PRE_OUT_DIR}/${TRK}"
     fetch "${TRK_OUT_DIR}/${TRK}"
-    fetch "${IN_DIR}/${GEO}"
+    fetch "${PMU_GEO:-${IN_DIR}/${GEO}}" "${WORK}/${GEO}"
     PREFILTER_ARGS=(
         -i "${WORK}/${TRK}"
         -o "${WORK}/pre_${TRK}"

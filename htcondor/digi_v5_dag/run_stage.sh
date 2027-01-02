@@ -112,7 +112,7 @@ done_already() {
 
 fetch() {  # copy input to scratch; use xrdcp on /eos/* to bypass stale FUSE cache
     local src="$1"
-    local dst="${WORK}/$(basename "$1")"
+    local dst="${2:-${WORK}/$(basename "$1")}"
     if [ -L "${src}" ]; then
         src="$(readlink -f "${src}" 2>/dev/null || echo "${src}")"
     fi
@@ -244,14 +244,19 @@ sim)
 
 mceb)
     done_already "${OUT_DIR}/${MCEB}"
-    fetch "${OUT_DIR}/${GEO}"
+    fetch "${PMU_GEO:-${OUT_DIR}/${GEO}}" "${WORK}/${GEO}"
     if [ -n "${CHUNK_EVENTS:-}" ]; then
-        SIM_SRC="${OUT_DIR}/${SIM}"
+        SIM_SRC="${PMU_RAW:-${OUT_DIR}/${SIM}}"
         [ -L "${SIM_SRC}" ] && SIM_SRC="$(readlink -f "${SIM_SRC}" 2>/dev/null || echo "${SIM_SRC}")"
-        [ "$(eos_size "${SIM_SRC}")" -gt 0 ] 2>/dev/null || [ -s "${SIM_SRC}" ] || { echo "ERROR: missing input ${OUT_DIR}/${SIM}" >&2; exit 2; }
         START_EVT=$(( (PARTITION - 1) * CHUNK_EVENTS ))
-        MCEB_IN="$(eos_url "${SIM_SRC}")"
+        if [ -s "${SIM_SRC}" ]; then
+            MCEB_IN="${SIM_SRC}"
+        else
+            fetch "${SIM_SRC}"
+            MCEB_IN="${WORK}/$(basename "${SIM_SRC}")"
+        fi
         MCEB_RANGE=(-i "${START_EVT}" -n "${CHUNK_EVENTS}")
+        echo " ~ chunk ${PARTITION}: entries ${START_EVT} .. $(( START_EVT + CHUNK_EVENTS - 1 )) of ${MCEB_IN}"
     else
         fetch "${OUT_DIR}/${SIM}"
         MCEB_IN="${WORK}/${SIM}"
@@ -268,7 +273,7 @@ mceb)
 digi)
     done_already "${OUT_DIR}/${DIG}"
     fetch "${OUT_DIR}/${MCEB}"
-    fetch "${OUT_DIR}/${GEO}"
+    fetch "${PMU_GEO:-${OUT_DIR}/${GEO}}" "${WORK}/${GEO}"
     python3 -X faulthandler "${SNDSW_ROOT}/shipLHC/run_digiSND.py" \
         -f "${WORK}/${MCEB}" -g "${WORK}/${GEO}" -cpp || true
     [ -s "${WORK}/${DIG}" ] || { echo "ERROR: cpp digitization output ${DIG} missing" >&2; exit 5; }
@@ -287,11 +292,15 @@ truth)
     fi
     fetch "${OUT_DIR}/${DIG}"
     if [ -n "${CHUNK_EVENTS:-}" ]; then
-        SIM_SRC="${OUT_DIR}/${SIM}"
+        SIM_SRC="${PMU_RAW:-${OUT_DIR}/${SIM}}"
         [ -L "${SIM_SRC}" ] && SIM_SRC="$(readlink -f "${SIM_SRC}" 2>/dev/null || echo "${SIM_SRC}")"
-        [ "$(eos_size "${SIM_SRC}")" -gt 0 ] 2>/dev/null || [ -s "${SIM_SRC}" ] || { echo "ERROR: missing input ${OUT_DIR}/${SIM}" >&2; exit 2; }
         START_EVT=$(( (PARTITION - 1) * CHUNK_EVENTS ))
-        TRUTH_IN="$(eos_url "${SIM_SRC}")"
+        if [ -s "${SIM_SRC}" ]; then
+            TRUTH_IN="${SIM_SRC}"
+        else
+            [ "$(eos_size "${SIM_SRC}")" -gt 0 ] 2>/dev/null || { echo "ERROR: missing input ${SIM_SRC}" >&2; exit 2; }
+            TRUTH_IN="$(eos_url "${SIM_SRC}")"
+        fi
         TRUTH_RANGE=(--truth-entry-range "${START_EVT}" "${CHUNK_EVENTS}")
     else
         fetch "${OUT_DIR}/${SIM}"

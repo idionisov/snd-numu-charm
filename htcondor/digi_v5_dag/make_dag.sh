@@ -111,8 +111,8 @@ ENV_VARS="FORCE=${FORCE} NEVENTS=${NEVENTS} ${SAMPLE_ENV}"
             if [ "${SAMPLE}" = "pmu2022" ]; then
                 case "${stage}" in
                     sim)   flavour="espresso" ;;
-                    mceb)  flavour="longlunch"; memory="4GB" ;;
-                    truth) flavour="longlunch" ;;
+                    mceb)  flavour="longlunch"; memory="4GB"; disk="6GB" ;;
+                    truth) flavour="longlunch"; disk="6GB" ;;
                 esac
             fi
             node="${stage^^}_${p}"
